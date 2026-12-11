@@ -3,7 +3,7 @@
 //  - SSH servers: opens an SSH tunnel (using ~/.ssh/config) and signs in with the server's token.
 //  - URL servers: opens a URL such as https://lab.tailnet.ts.net.
 // Every server gets its own window and cookie partition.
-const { app, BrowserWindow, ipcMain, Menu, shell, nativeTheme } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, shell, nativeTheme, dialog } = require('electron');
 const { spawn, execFile, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -333,6 +333,23 @@ async function appVersion() {
 }
 
 let updating = false;
+const updateFailedFlag = () => path.join(app.getPath('userData'), 'update-failed');
+
+// macOS blocks replacing an app in /Applications unless the user allows it under App Management
+function reportFailedUpdate() {
+  const flag = updateFailedFlag();
+  if (!fs.existsSync(flag)) return;
+  try { fs.rmSync(flag); } catch { /* ignore */ }
+  dialog.showMessageBox({
+    type: 'warning',
+    message: '앱을 업데이트하지 못했습니다',
+    detail: 'macOS가 응용 프로그램 폴더의 앱을 바꾸지 못하게 막았습니다. 시스템 설정 → 개인정보 보호 및 보안 → 앱 관리에서 AgentDeck을 켠 뒤 다시 업데이트하세요.',
+    buttons: ['설정 열기', '닫기'],
+    defaultId: 0,
+  }).then(({ response }) => {
+    if (response === 0) shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles');
+  });
+}
 async function appUpdate() {
   if (updating) return { ok: false, error: '이미 업데이트 중입니다' };
   const bundle = appBundle();
@@ -360,7 +377,8 @@ async function appUpdate() {
       '#!/bin/bash',
       `while kill -0 ${process.pid} 2>/dev/null; do sleep 0.3; done`,
       `rm -rf ${shq(bundle + '.old')}`,
-      `mv ${shq(bundle)} ${shq(bundle + '.old')} && mv ${shq(fresh)} ${shq(bundle)} && rm -rf ${shq(bundle + '.old')} || mv ${shq(bundle + '.old')} ${shq(bundle)}`,
+      `if mv ${shq(bundle)} ${shq(bundle + '.old')} && mv ${shq(fresh)} ${shq(bundle)}; then rm -rf ${shq(bundle + '.old')}; else`,
+      `  [ -e ${shq(bundle)} ] || mv ${shq(bundle + '.old')} ${shq(bundle)}; touch ${shq(updateFailedFlag())}; fi`,
       `open ${shq(bundle)}`,
       `rm -rf ${shq(tmp)}`,
     ].join('\n'), { mode: 0o755 });
@@ -438,6 +456,7 @@ function buildMenu() {
 app.whenReady().then(() => {
   buildMenu();
   showLauncher();
+  reportFailedUpdate();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) showLauncher(); });
 });
 
