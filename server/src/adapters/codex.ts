@@ -53,6 +53,8 @@ interface Handler {
 }
 
 /** A single `codex app-server` child process speaking JSON-RPC over stdio. */
+let bwrapNoted = false;
+
 function withTimeout<T>(p: Promise<T>, ms: number, msg: string): Promise<T> {
   let t: NodeJS.Timeout | undefined;
   return Promise.race([p, new Promise<T>((_, rej) => { t = setTimeout(() => rej(new Error(msg)), ms); })]).finally(() => clearTimeout(t));
@@ -87,7 +89,13 @@ class CodexServer {
     const gen = this.generation;
     proc.stderr.on('data', (d) => {
       const s = String(d).trim();
-      if (s && /error|panic/i.test(s)) console.error('[codex]', s.slice(0, 500));
+      if (!s) return;
+      // not a real error: codex falls back to its bundled bubblewrap sandbox
+      if (/bubblewrap/i.test(s) && /bundled/i.test(s)) {
+        if (!bwrapNoted) { bwrapNoted = true; console.log('[codex] 시스템 bubblewrap이 없어 Codex 내장 샌드박스를 씁니다 (정상 동작)'); }
+        return;
+      }
+      if (/error|panic/i.test(s)) console.error('[codex]', s.slice(0, 500));
     });
     const gone = (why: string) => {
       if (this.proc !== proc) return;
