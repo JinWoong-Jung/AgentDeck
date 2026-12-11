@@ -8,6 +8,7 @@ import { TeamPage } from './components/TeamView';
 import { NewSession } from './components/NewSession';
 import { SettingsModal, applyTheme } from './components/Settings';
 import { Button } from './components/ui';
+import { QuickOpen } from './components/QuickOpen';
 
 type Route = { kind: 's' | 't'; id: string } | null;
 function route(): Route {
@@ -24,6 +25,14 @@ export default function App() {
   const teamId = r?.kind === 't' ? r.id : null;
   const [mobileNew, setMobileNew] = useState(false);
   const [settings, setSettings] = useState(false);
+  const [quick, setQuick] = useState(false);
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') { e.preventDefault(); setQuick((v) => !v); }
+    };
+    window.addEventListener('keydown', k);
+    return () => window.removeEventListener('keydown', k);
+  }, []);
 
   useEffect(() => { applyTheme(localStorage.getItem('theme') ?? 'system'); boot(); registerSW(); }, []);
   useEffect(() => {
@@ -67,6 +76,8 @@ export default function App() {
           : <NewSession onCreated={(s) => go(s.id)} onBack={() => setMobileNew(false)} />}
       </main>
       <SettingsModal open={settings} onClose={() => setSettings(false)} />
+      <QuickOpen open={quick} onClose={() => setQuick(false)} onSession={(s) => go(s)} onTeam={(t) => nav({ kind: 't', id: t })}
+        onNew={() => { go(null); setMobileNew(true); }} />
       {toast && (
         <div className={clsx('rise fixed bottom-24 left-1/2 z-[70] max-w-[90vw] -translate-x-1/2 rounded-ctl px-4 py-2.5 text-[13.5px] shadow-card',
           toast.kind === 'error' ? 'bg-err text-white' : 'bg-ink text-ink-fg')}>

@@ -204,6 +204,9 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     return json(res, 200, { ok: true });
   }
 
+  const cm = p.match(/^\/api\/sessions\/([\w-]+)\/commands$/);
+  if (cm && method === 'GET') return json(res, 200, await sessions.commands(cm[1]));
+
   const rm = p.match(/^\/api\/sessions\/([\w-]+)\/reload$/);
   if (rm && method === 'POST') {
     await sessions.reloadHistory(rm[1]);

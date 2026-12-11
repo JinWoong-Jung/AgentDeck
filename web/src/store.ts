@@ -281,6 +281,8 @@ export const actions = {
   setModel(sessionId: string, model: string) { wsSend({ t: 'set_model', sessionId, model }); },
   markRead(sessionId: string) { wsSend({ t: 'mark_read', sessionId }); },
   async rename(id: string, title: string) { await api(`/api/sessions/${id}`, { method: 'PATCH', json: { title } }); },
+  async pin(id: string, pinned: boolean) { await api(`/api/sessions/${id}`, { method: 'PATCH', json: { pinned } }); },
+  async markUnread(id: string) { await api(`/api/sessions/${id}`, { method: 'PATCH', json: { unread: true } }); },
   async archive(id: string, archived: boolean) { await api(`/api/sessions/${id}`, { method: 'PATCH', json: { archived } }); },
   async remove(id: string) { await api(`/api/sessions/${id}`, { method: 'DELETE' }); },
   async forward(from: string, to: string) { await api(`/api/sessions/${from}/forward`, { json: { to } }); },

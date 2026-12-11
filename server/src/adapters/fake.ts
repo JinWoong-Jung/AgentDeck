@@ -189,7 +189,12 @@ export class FakeDriver implements AgentDriver {
     return [{ kind: 'user_message', text: '이전 대화 예시' }, { kind: 'assistant_message', itemId: 'h1', text: '이전에 이렇게 답했습니다.' }];
   }
   // following transcripts works on the real files, so it can be tried with fake agents too
-  transcriptPath(id: string, cwd: string) { return this.real.transcriptPath?.(id, cwd) ?? Promise.resolve(null); }
+  async commands() {
+    return this.kind === 'claude'
+      ? [{ name: 'compact', description: 'Free up context by summarizing the conversation', hint: '<optional custom summarization instructions>' }, { name: 'context', description: 'Show current context usage' }, { name: 'code-review', description: 'Review the current diff', hint: '[low|medium|high]' }]
+      : [{ name: 'compact', description: '대화를 요약해 컨텍스트를 비웁니다' }, { name: 'review', description: '코드 리뷰', hint: '[base <branch>]' }];
+  }
+    transcriptPath(id: string, cwd: string) { return this.real.transcriptPath?.(id, cwd) ?? Promise.resolve(null); }
   readTranscript(id: string, cwd: string, cursor?: string) {
     return this.real.readTranscript?.(id, cwd, cursor) ?? Promise.resolve({ events: [], cursor: cursor ?? '0' });
   }

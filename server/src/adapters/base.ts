@@ -1,5 +1,5 @@
 import type {
-  AgentInfo, AgentKind, AgentUsage, EventBody, ExistingSession, FileDiff, PermissionChoice, SessionMeta, SessionState, ToolKind, VersionInfo,
+  AgentInfo, AgentKind, AgentUsage, EventBody, ExistingSession, FileDiff, PermissionChoice, SessionMeta, SessionState, SlashCommand, ToolKind, VersionInfo,
 } from '../../../shared/types.js';
 
 /** What an agent runtime reports back to its session. */
@@ -65,6 +65,8 @@ export interface AgentRuntime {
   teamChanged?(): void;
   /** restart the agent process (now if idle, else after this turn) so it picks up a new binary */
   reload?(): void;
+  /** run a "/" command natively; false means "not mine, send it as text" */
+  command?(name: string, args: string): Promise<boolean>;
 }
 
 export interface AgentDriver {
@@ -87,6 +89,8 @@ export interface AgentDriver {
   update?(): Promise<string>;
   /** drop the long-lived agent process so the next use starts the new binary */
   restart?(): void;
+  /** the "/" commands available in a session */
+  commands?(meta: SessionMeta): Promise<SlashCommand[]>;
   shutdown(): void;
 }
 

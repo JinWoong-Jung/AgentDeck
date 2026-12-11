@@ -3,7 +3,7 @@ import { existsSync, statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import type {
-  AgentKind, CreateSessionReq, EventBody, ServerMsg, SessionMeta, Team, TeamMemberRef, TimelineEvent,
+  AgentKind, CreateSessionReq, EventBody, ServerMsg, SessionMeta, SlashCommand, Team, TeamMemberRef, TimelineEvent,
 } from '../../shared/types.js';
 import type { AgentDriver, AgentRuntime, AgentSink, Attachment, PermissionAnswer, TeamApi, TeamMember } from './adapters/base.js';
 import type { Store } from './store.js';
@@ -553,10 +553,46 @@ export class SessionManager {
     if (meta.archived) this.update(id, { archived: false });
     this.markOwn(id);
     const rt = this.runtime(id);
-    rt.send(text, images).catch((e) => {
+    if (!from && !images.length && text.startsWith('/') && await this.slashCommand(id, rt, text)) return;
+    rt.send(this.withSender(id, text, from), images).catch((e) => {
       this.emit(id, { kind: 'info', level: 'error', text: `전송 실패: ${e?.message ?? e}` });
       this.sinkFor(id).setState('error');
     });
+  }
+
+  /** "/model x" is handled here so the session's model stays in sync; other commands go to the agent */
+  private async slashCommand(id: string, rt: AgentRuntime, text: string): Promise<boolean> {
+    const m = text.trim().match(/^\/([\w:.-]+)\s*([\s\S]*)$/);
+    if (!m) return false;
+    const [, name, args] = m;
+    if (name === 'model' && args.trim()) {
+      await this.setModel(id, args.trim());
+      this.emit(id, { kind: 'info', text: `모델을 ${args.trim()}(으)로 바꿨습니다` });
+      return true;
+    }
+    try { return (await rt.command?.(name, args.trim())) ?? false; }
+    catch (e: any) { this.emit(id, { kind: 'info', level: 'error', text: `/${name} 실패: ${e?.message ?? e}` }); return true; }
+  }
+
+  /** the "/" commands for the composer */
+  async commands(id: string): Promise<SlashCommand[]> {
+    const meta = this.store.get(id);
+    if (!meta) throw new Error('no such session');
+    const live = await (this.runtimes.get(id) as any)?.liveCommands?.();
+    if (live?.length) return live;
+    return (await this.drivers[meta.agent].commands?.(meta)) ?? [];
+  }
+
+  /** tell the agent who a team message is from; the user sees the sender in the UI already */
+  private withSender(id: string, text: string, from?: { id: string; name: string }): string {
+    if (!from || text.startsWith('[')) return text;
+    const lead = this.leadIdOf(id);
+    if (lead && from.id === lead) {
+      const role = this.ref(id)?.role;
+      return `[메인 에이전트 '${from.name}'의 지시${role ? ` · 내 역할: ${role}` : ''}]\n\n${text}`;
+    }
+    if (this.leadIdOf(from.id) === id) return `[서브에이전트 '${from.name}'의 메시지]\n\n${text}`;
+    return `['${from.name}'에서 온 메시지]\n\n${text}`;
   }
 
   async interrupt(id: string) { await this.runtimes.get(id)?.interrupt(); }
@@ -584,10 +620,12 @@ export class SessionManager {
     if (m?.unread) this.update(id, { unread: false });
   }
 
-  patch(id: string, p: { title?: string; archived?: boolean }) {
+  patch(id: string, p: { title?: string; archived?: boolean; pinned?: boolean; unread?: boolean }) {
     const clean: Partial<SessionMeta> = {};
     if (typeof p.title === 'string' && p.title.trim()) clean.title = p.title.trim().slice(0, 200);
     if (typeof p.archived === 'boolean') clean.archived = p.archived;
+    if (typeof p.pinned === 'boolean') clean.pinned = p.pinned;
+    if (typeof p.unread === 'boolean') clean.unread = p.unread;
     this.update(id, clean);
     if (p.archived) this.closeRuntime(id);
   }

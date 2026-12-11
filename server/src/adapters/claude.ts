@@ -8,7 +8,7 @@ import {
   query, listSessions, getSessionMessages, createSdkMcpServer, tool,
   type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type PermissionResult, type PermissionUpdate,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, SessionMeta, Question, UsageWindow, VersionInfo } from '../../../shared/types.js';
+import type { AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, SessionMeta, Question, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
 import { type BinChoice, npmLatest, pickClaude, run } from '../bins.js';
 import {
   type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer, type TeamApi,
@@ -224,11 +224,15 @@ const TEAM_PREFIX = 'mcp__agentdeck__';
 function text(t: string) { return { content: [{ type: 'text' as const, text: t }] }; }
 
 function teamServer(team: TeamApi) {
-  const status = tool('team_status', '이 AgentDeck 팀의 리더와 서브에이전트 목록, 각자의 역할·작업·현재 상태를 봅니다.', {}, async () => {
+  const status = tool('team_status', '이 AgentDeck 팀의 이름·목표, 나의 위치, 팀원 목록(역할·맡은 작업·현재 상태)을 봅니다.', {}, async () => {
+    const me = team.self();
+    const head = me
+      ? `팀: ${me.teamName}${me.goal ? `\n팀 목표: ${me.goal}` : ''}\n나: ${me.name} (${me.isLead ? '메인 에이전트' : `서브에이전트, 메인: ${me.leadName ?? '-'}`})`
+      : '';
     const lines = team.members().map((m) =>
-      `- ${m.name} (${m.agent === 'claude' ? 'Claude Code' : 'Codex'}${m.isLead ? ', 리더' : ''}) · 상태: ${m.state}${m.pending ? ` · 사용자 승인 대기 ${m.pending}건` : ''}`
-      + (m.role ? `\n  역할: ${m.role}` : '') + (m.task ? `\n  작업: ${m.task.slice(0, 400)}` : ''));
-    return text(lines.join('\n') || '팀이 없습니다.');
+      `- ${m.name} (${m.agent === 'claude' ? 'Claude Code' : 'Codex'}${m.isLead ? ', 메인' : ''}) · 상태: ${m.state}${m.pending ? ` · 사용자 승인 대기 ${m.pending}건` : ''}`
+      + (m.role ? `\n  역할: ${m.role}` : '') + (m.task && !m.isLead ? `\n  작업: ${m.task.slice(0, 600)}` : ''));
+    return text([head, lines.join('\n')].filter(Boolean).join('\n\n') || '팀이 없습니다.');
   });
   const delegate = tool('delegate',
     '서브에이전트에게 작업을 보냅니다. 서브에이전트는 별도 세션(자기 컨텍스트, 자기 폴더)에서 일합니다. '
@@ -247,21 +251,28 @@ function teamServer(team: TeamApi) {
   return createSdkMcpServer({ name: 'agentdeck', version: '0.1.0', tools: [status, delegate, read, report] });
 }
 
+// Kept fixed per role on purpose: names, roles and goals live in team_status, so editing them
+// does not change the system prompt and throw away the prompt cache of a long conversation.
 function teamPrompt(team: TeamApi): string | undefined {
   const me = team.self();
   if (!me) return undefined;
   if (me.isLead) {
-    const roster = team.members().filter((m) => !m.isLead)
-      .map((m) => `- ${m.name}${m.role ? `: ${m.role}` : ''}`).join('\n');
-    return `# AgentDeck 팀\n당신은 AgentDeck 팀 '${me.teamName}'의 메인 에이전트(리더) '${me.name}'입니다. 서브에이전트들이 각자 별도 세션에서 일합니다.\n`
-      + (me.goal ? `팀 목표:\n${me.goal}\n` : '')
-      + (roster ? `서브에이전트:\n${roster}\n` : '')
-      + `agentdeck 도구(team_status, delegate, read_result)로 팀원 상태를 보고 작업을 맡기세요. 각 서브에이전트의 역할에 맞는 일을 맡기고, 받은 결과를 종합하세요. `
-      + `"[이름 보고 · …]"로 시작하는 메시지는 서브에이전트가 보낸 결과입니다.`;
+    return `# AgentDeck 팀\n당신은 AgentDeck 팀의 메인 에이전트입니다. 서브에이전트들이 각자 별도 세션에서 일합니다. `
+      + `팀 이름·목표·팀원의 역할은 team_status로 확인하고, delegate로 역할에 맞는 일을 맡긴 뒤 결과를 종합하세요. `
+      + `"[이름 보고 · …]"로 시작하는 메시지는 서브에이전트가 보낸 결과입니다. `
+      + `서브에이전트는 각자 긴 대화를 다시 읽으며 일하므로, 꼭 필요한 팀원에게만, 한 번에 묶어서 맡기세요.`;
   }
-  return `# AgentDeck 팀\n당신은 팀 '${me.teamName}'에서 메인 에이전트 '${me.leadName}' 아래의 서브에이전트 '${me.name}'입니다.`
-    + (me.role ? ` 역할: ${me.role}.` : '') + (me.task ? `\n맡은 작업: ${me.task}` : '')
-    + `\n리더가 보낸 메시지에는 출처가 표시됩니다. 작업을 마치면 결과를 분명하게 정리해 답하세요(자동으로 리더에게 전달됩니다). 리더에게 따로 알릴 것이 있으면 report_to_lead를 쓰세요.`;
+  return `# AgentDeck 팀\n당신은 AgentDeck 팀의 서브에이전트입니다. 팀 이름·메인 에이전트·나의 역할과 맡은 작업은 team_status로 확인하세요. `
+    + `메인 에이전트가 보낸 메시지에는 출처가 표시됩니다. 작업을 마치면 결과를 분명하게 정리해 답하세요(자동으로 메인에게 전달됩니다). `
+    + `메인에게 따로 알릴 것이 있으면 report_to_lead를 쓰세요.`;
+}
+
+// commands that only make sense in the terminal UI, or that AgentDeck does itself
+const HIDDEN_COMMANDS = new Set(['color', 'focus', 'clear', 'rename', 'exit', 'quit', 'resume', 'login', 'logout', 'vim', 'terminal-setup']);
+
+function toCommands(list: any[]): SlashCommand[] {
+  return (list ?? []).filter((c) => c?.name && !HIDDEN_COMMANDS.has(c.name))
+    .map((c) => ({ name: String(c.name), description: c.description || undefined, hint: c.argumentHint || undefined }));
 }
 
 class ClaudeRuntime implements AgentRuntime {
@@ -286,6 +297,7 @@ class ClaudeRuntime implements AgentRuntime {
     const mode = this.meta.mode as PermissionMode;
     this.bypassAllowed = mode === 'bypassPermissions';
     const append = teamPrompt(this.sink.team);
+    this.startedPrompt = append;
     this.q = query({
       prompt: this.input,
       options: {
@@ -346,6 +358,9 @@ class ClaudeRuntime implements AgentRuntime {
           });
         } else if (m.subtype === 'compact_boundary') {
           this.sink.emit({ kind: 'info', text: `대화를 압축했습니다 (${m.compact_metadata?.pre_tokens ?? '?'} 토큰 → 요약)` });
+        } else if (m.subtype === 'status') {
+          if (m.status === 'compacting') this.sink.emit({ kind: 'info', text: '대화를 압축하는 중…' });
+          else if (m.compact_result === 'failed') this.sink.emit({ kind: 'info', level: 'warn', text: `압축하지 못했습니다: ${m.compact_error ?? ''}`.trim() });
         } else if (m.subtype === 'api_retry') {
           this.sink.emit({ kind: 'info', level: 'warn', text: `API 재시도 중… ${m.error ?? ''}`.trim() });
         } else if (m.subtype === 'local_command_output') {
@@ -467,14 +482,21 @@ class ClaudeRuntime implements AgentRuntime {
   }
 
   private restartAfterTurn = false;
+  private startedPrompt: string | undefined;
 
   teamChanged() {
-    // team tools and the team prompt are fixed when the CLI starts; pick up changes on the next message
+    // team tools and the team prompt are fixed when the CLI starts; pick up changes on the next message.
+    // Restart only if they would differ: a restart with the same prompt is free, a different one re-reads the whole conversation.
     if (!this.q) return;
+    if (teamPrompt(this.sink.team) === this.startedPrompt) return;
     if (this.running) this.restartAfterTurn = true; else this.stopQuery();
   }
 
-  reload() { this.teamChanged(); }
+  /** restart the CLI (e.g. after it was updated); waits for a running turn */
+  reload() {
+    if (!this.q) return;
+    if (this.running) this.restartAfterTurn = true; else this.stopQuery();
+  }
 
   private stopQuery() {
     const q = this.q;
@@ -492,8 +514,10 @@ class ClaudeRuntime implements AgentRuntime {
     }));
     if (text) content.push({ type: 'text', text });
     this.beginTurn();
+    // "/compact", "/context", skills…: the CLI recognizes them in a plain-text message
+    const slash = !images.length && text.startsWith('/');
     this.input!.push({
-      type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: this.meta.agentSessionId ?? '',
+      type: 'user', message: { role: 'user', content: slash ? text : content }, parent_tool_use_id: null, session_id: this.meta.agentSessionId ?? '',
     } as SDKUserMessage);
   }
 
@@ -533,6 +557,12 @@ class ClaudeRuntime implements AgentRuntime {
     this.meta.model = model;
     if (this.q) await this.q.setModel(model || undefined).catch(() => {});
     this.sink.patchMeta({ model });
+  }
+
+  /** the command list of the running CLI, if there is one */
+  async liveCommands(): Promise<SlashCommand[] | null> {
+    if (!this.q) return null;
+    try { return toCommands(await this.q.supportedCommands()); } catch { return null; }
   }
 
   close() {
@@ -662,6 +692,39 @@ export class ClaudeDriver implements AgentDriver {
       }
     }
     return { events: out, cursor: String(from + end + 1) };
+  }
+
+  // ---------- "/" commands ----------
+  private commandCache = new Map<string, { at: number; list: Promise<SlashCommand[]> }>();
+
+  /** commands for a folder (skills and custom commands depend on it); asks a short-lived CLI, sends no prompt */
+  async commands(meta: SessionMeta): Promise<SlashCommand[]> {
+    const hit = this.commandCache.get(meta.cwd);
+    if (hit && Date.now() - hit.at < 10 * 60_000) return hit.list;
+    const list = this.probeCommands(meta.cwd);
+    this.commandCache.set(meta.cwd, { at: Date.now(), list });
+    list.catch(() => this.commandCache.delete(meta.cwd));
+    return list;
+  }
+
+  private async probeCommands(cwd: string): Promise<SlashCommand[]> {
+    const input = new InputQueue();
+    let q: Query | null = null;
+    try {
+      q = query({
+        prompt: input,
+        options: { cwd, settingSources: ['user', 'project', 'local'], persistSession: false, pathToClaudeCodeExecutable: this.bin } as any,
+      });
+      let timer: NodeJS.Timeout | undefined;
+      const list: any = await Promise.race([
+        q.supportedCommands(),
+        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('명령 목록을 가져오지 못했습니다')), 30_000); }),
+      ]).finally(() => clearTimeout(timer));
+      return toCommands(list);
+    } finally {
+      input.end();
+      try { q?.close(); } catch { /* ignore */ }
+    }
   }
 
   // ---------- plan usage ----------

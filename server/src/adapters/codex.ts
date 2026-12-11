@@ -1,11 +1,26 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { existsSync } from 'node:fs';
-import type { AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, Question, SessionMeta, UsageWindow, VersionInfo } from '../../../shared/types.js';
+import type { AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, Question, SessionMeta, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
 import { type BinChoice, bundledCodexBin, isNpmGlobal, npmLatest, pickCodex, run } from '../bins.js';
 import { type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer, truncate } from './base.js';
+
+/** what Codex's own "/" commands become here (the app-server has no command runner; each is mapped) */
+const CODEX_COMMANDS: SlashCommand[] = [
+  { name: 'compact', description: '대화를 요약해 컨텍스트를 비웁니다' },
+  { name: 'review', description: '코드 리뷰: 커밋 안 된 변경 (base <브랜치>, commit <sha>, 또는 검토 지시를 붙일 수 있음)', hint: '[base <branch> | commit <sha> | 지시]' },
+  { name: 'diff', description: '작업 폴더의 git diff를 보여 줍니다' },
+  { name: 'status', description: '모델, 모드, 폴더, 컨텍스트 사용량' },
+  { name: 'model', description: '모델 바꾸기', hint: '<model>' },
+  { name: 'init', description: 'AGENTS.md를 만들어 달라고 요청합니다' },
+  { name: 'rename', description: '세션 이름 바꾸기', hint: '<이름>' },
+];
+
+const INIT_PROMPT = 'Generate a file named AGENTS.md that serves as a contributor guide for this repository. '
+  + 'Look at the project structure, build/test commands, coding style and conventions, and write concise, specific guidance '
+  + '(project structure, build and test commands, style, testing, commit and PR guidelines). Keep it short and accurate.';
 
 const MODES: AgentInfo['modes'] = [
   { id: 'read-only', label: 'Read only', description: '읽기만 합니다. 수정·실행은 매번 묻습니다' },
@@ -213,6 +228,9 @@ class CodexTranslator {
       case 'collabAgentToolCall':
         this.emit({ kind: 'tool_start', itemId: item.id, tool: 'task', name: String(item.tool), title: item.prompt ? truncate(item.prompt, 200)! : String(item.tool) });
         break;
+      case 'enteredReviewMode':
+        this.emit({ kind: 'info', text: `코드 리뷰를 시작합니다${item.review ? `: ${item.review}` : ''}` });
+        break;
     }
   }
 
@@ -252,6 +270,9 @@ class CodexTranslator {
         break;
       case 'contextCompaction':
         this.emit({ kind: 'info', text: '대화를 압축했습니다' });
+        break;
+      case 'exitedReviewMode':
+        if (item.review) this.emit({ kind: 'assistant_message', itemId: item.id, text: item.review });
         break;
     }
   }
@@ -500,6 +521,61 @@ class CodexRuntime implements AgentRuntime, Handler {
     this.sink.patchMeta({ model });
   }
 
+  async command(name: string, args: string): Promise<boolean> {
+    const fail = (e: any) => this.sink.emit({ kind: 'info', level: 'error', text: `/${name} 실패: ${e?.message ?? e}` });
+    switch (name) {
+      case 'compact':
+      case 'review': {
+        if (this.activeTurn) { this.sink.emit({ kind: 'info', level: 'warn', text: `작업이 끝난 뒤에 /${name}을 실행하세요` }); return true; }
+        this.sink.setState('running');
+        try {
+          await this.ensureThread();
+          if (name === 'compact') {
+            this.sink.emit({ kind: 'info', text: '대화를 압축하는 중…' });
+            await this.server.request('thread/compact/start', { threadId: this.threadId });
+          } else {
+            const [k, v] = [args.split(/\s+/)[0], args.split(/\s+/).slice(1).join(' ')];
+            const target = !args ? { type: 'uncommittedChanges' }
+              : k === 'base' && v ? { type: 'baseBranch', branch: v }
+              : k === 'commit' && v ? { type: 'commit', sha: v, title: null }
+              : { type: 'custom', instructions: args };
+            const r = await this.server.request('review/start', { threadId: this.threadId, target, delivery: 'inline' });
+            if (r?.turn?.id && !this.activeTurn) this.beginTurn(r.turn.id);
+          }
+        } catch (e) { fail(e); this.sink.setState('idle'); }
+        return true;
+      }
+      case 'init':
+        await this.send(INIT_PROMPT, []);
+        return true;
+      case 'rename':
+        if (!args) { this.sink.emit({ kind: 'info', level: 'warn', text: '/rename 뒤에 새 이름을 적어 주세요' }); return true; }
+        this.sink.patchMeta({ title: args.slice(0, 200) });
+        if (this.threadId) this.server.request('thread/name/set', { threadId: this.threadId, name: args }).catch(() => {});
+        return true;
+      case 'status': {
+        const u = this.lastUsage;
+        const ctx = u?.last?.totalTokens && u?.modelContextWindow ? `${Math.round(u.last.totalTokens / 1000)}k / ${Math.round(u.modelContextWindow / 1000)}k (${Math.round((u.last.totalTokens / u.modelContextWindow) * 100)}%)` : '아직 모름';
+        this.sink.emit({
+          kind: 'info',
+          text: [`모델: ${this.meta.model || '기본값'}`, `모드: ${this.meta.mode}`, `폴더: ${this.meta.cwd}`, `스레드: ${this.threadId ?? '아직 시작 전'}`, `컨텍스트: ${ctx}`].join('\n'),
+        });
+        return true;
+      }
+      case 'diff': {
+        const id = `diff-${Date.now()}`;
+        this.sink.emit({ kind: 'tool_start', itemId: id, tool: 'bash', name: 'shell', title: 'git diff', input: { command: 'git diff', cwd: this.meta.cwd } });
+        const out = await new Promise<{ ok: boolean; text: string }>((resolve) => {
+          execFile('git', ['-c', 'core.pager=cat', 'diff', '--stat', '--patch', 'HEAD'], { cwd: this.meta.cwd, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) =>
+            resolve({ ok: !err, text: err ? String(stderr || err.message) : stdout || '변경 사항이 없습니다' }));
+        });
+        this.sink.emit({ kind: 'tool_end', itemId: id, ok: out.ok, output: truncate(out.text) });
+        return true;
+      }
+    }
+    return false;
+  }
+
   close() {
     this.closed = true;
     this.cancelPending();
@@ -512,6 +588,7 @@ class CodexRuntime implements AgentRuntime, Handler {
 
 export class CodexDriver implements AgentDriver {
   kind = 'codex' as const;
+  async commands(): Promise<SlashCommand[]> { return CODEX_COMMANDS; }
   private server: CodexServer;
   private models: AgentInfo['models'] | null = null;
   private choice: BinChoice;

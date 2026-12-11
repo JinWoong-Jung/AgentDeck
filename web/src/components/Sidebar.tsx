@@ -1,10 +1,11 @@
 import { useMemo, useState } from 'react';
 import clsx from 'clsx';
-import { Plus, Settings, Archive, Search, WifiOff, Network, Crown, Users } from 'lucide-react';
+import { Plus, Settings, Archive, Search, WifiOff, Network, Crown, Users, MoreHorizontal, Pin } from 'lucide-react';
 import type { AgentKind, SessionMeta, Team } from '../../../shared/types';
 import { actions, teamOf, toast, useStore } from '../store';
 import { AgentMark, StatusDot, basename, relTime, stateText } from './ui';
 import { UsagePanel } from './Usage';
+import { SessionMenu, type MenuAt } from './SessionMenu';
 
 export function Logo() {
   return (
@@ -20,16 +21,22 @@ export function Logo() {
   );
 }
 
-function Row({ s, active, onOpen }: { s: SessionMeta; active: boolean; onOpen: (id: string) => void }) {
+function Row({ s, active, onOpen, onMenu, menuOpen }: {
+  s: SessionMeta; active: boolean; onOpen: (id: string) => void; onMenu: (at: MenuAt) => void; menuOpen: boolean;
+}) {
   const teams = useStore((st) => st.teams);
   const t = teamOf(teams, s.id);
   return (
+    <div className="group relative">
     <button onClick={() => onOpen(s.id)}
-      className={clsx('group flex w-full items-start gap-2.5 rounded-ctl px-2.5 py-2 text-left transition-colors',
-        active ? 'bg-surface shadow-soft' : 'hover:bg-tint')}>
+      onContextMenu={(e) => { e.preventDefault(); onMenu({ id: s.id, x: e.clientX, y: e.clientY }); }}
+      className={clsx('flex w-full items-start gap-2.5 rounded-ctl px-2.5 py-2 text-left transition-colors',
+        active ? 'bg-surface shadow-soft' : menuOpen ? 'bg-tint' : 'hover:bg-tint')}>
       <span className="mt-[3px]"><AgentMark agent={s.agent} size={14} /></span>
       <span className="min-w-0 flex-1">
-        <span className={clsx('block truncate text-[13.5px]', s.unread || s.pending ? 'font-semibold' : 'font-medium')}>{s.title}</span>
+        <span className={clsx('flex items-center gap-1 truncate pr-6 text-[13.5px]', s.unread || s.pending ? 'font-semibold' : 'font-medium')}>
+          {s.pinned && <Pin size={11} className="shrink-0 text-faint" />}<span className="truncate">{s.title}</span>
+        </span>
         <span className="flex items-center gap-1.5 text-[11.5px] text-faint">
           <StatusDot s={s} className="size-1.5" />
           <span className={clsx(s.pending ? 'text-warn' : s.state === 'running' && 'text-ok')}>{stateText(s)}</span>
@@ -45,6 +52,13 @@ function Row({ s, active, onOpen }: { s: SessionMeta; active: boolean; onOpen: (
         </span>
       </span>
     </button>
+    <button title="메뉴" aria-label="세션 메뉴"
+      onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); onMenu({ id: s.id, x: r.left, y: r.bottom + 4 }); }}
+      className={clsx('absolute right-1.5 top-1.5 grid size-6 place-items-center rounded-[7px] text-muted hover:bg-line hover:text-fg',
+        menuOpen ? 'opacity-100' : 'opacity-0 focus:opacity-100 group-hover:opacity-100 [@media(pointer:coarse)]:opacity-60')}>
+      <MoreHorizontal size={15} />
+    </button>
+    </div>
   );
 }
 
@@ -89,14 +103,17 @@ export function Sidebar({ currentId, currentTeam, onOpen, onOpenTeam, onNew, onS
   const [filter, setFilter] = useState<'all' | AgentKind>('all');
   const [q, setQ] = useState('');
   const [showArchived, setShowArchived] = useState(false);
+  const [menu, setMenu] = useState<MenuAt | null>(null);
 
-  const { needs, active, recent, archived } = useMemo(() => {
+  const { pinned, needs, active, recent, archived } = useMemo(() => {
     const all = Object.values(sessions)
       .filter((s) => filter === 'all' || s.agent === filter)
       .filter((s) => !q || (s.title + ' ' + s.cwd).toLowerCase().includes(q.toLowerCase()))
       .sort((a, b) => b.updatedAt - a.updatedAt);
-    const live = all.filter((s) => !s.archived);
+    const pinned = all.filter((s) => !s.archived && s.pinned);
+    const live = all.filter((s) => !s.archived && !s.pinned);
     return {
+      pinned,
       needs: live.filter((s) => s.pending > 0 || s.state === 'waiting'),
       active: live.filter((s) => !(s.pending > 0 || s.state === 'waiting') && (s.state === 'running' || s.state === 'starting')),
       recent: live.filter((s) => !(s.pending > 0 || s.state === 'waiting') && s.state !== 'running' && s.state !== 'starting'),
@@ -110,7 +127,7 @@ export function Sidebar({ currentId, currentTeam, onOpen, onOpenTeam, onNew, onS
         <div className={clsx('mb-1 px-2.5 text-[11px] font-semibold uppercase tracking-[0.06em]', accent ?? 'text-faint')}>
           {title} <span className="font-normal opacity-70">{items.length}</span>
         </div>
-        <div className="space-y-0.5">{items.map((s) => <Row key={s.id} s={s} active={s.id === currentId} onOpen={onOpen} />)}</div>
+        <div className="space-y-0.5">{items.map((s) => <Row key={s.id} s={s} active={s.id === currentId} onOpen={onOpen} onMenu={setMenu} menuOpen={menu?.id === s.id} />)}</div>
       </div>
     ) : null;
 
@@ -158,10 +175,11 @@ export function Sidebar({ currentId, currentTeam, onOpen, onOpenTeam, onNew, onS
             </button>
           )}
         </div>
+        <Section title="고정됨" items={pinned} />
         <Section title="응답 필요" items={needs} accent="text-warn" />
         <Section title="작업 중" items={active} accent="text-ok" />
         <Section title="세션" items={recent} />
-        {!needs.length && !active.length && !recent.length && (
+        {!pinned.length && !needs.length && !active.length && !recent.length && (
           <div className="px-3 py-10 text-center text-[13px] text-faint">{q ? '검색 결과가 없습니다' : '아직 세션이 없습니다'}</div>
         )}
         {archived.length > 0 && (
@@ -169,11 +187,12 @@ export function Sidebar({ currentId, currentTeam, onOpen, onOpenTeam, onNew, onS
             <button onClick={() => setShowArchived((v) => !v)} className="flex items-center gap-1.5 px-2.5 py-1 text-[12px] text-faint hover:text-fg">
               <Archive size={13} /> 보관됨 {archived.length}
             </button>
-            {showArchived && <div className="mt-1 space-y-0.5 opacity-75">{archived.map((s) => <Row key={s.id} s={s} active={s.id === currentId} onOpen={onOpen} />)}</div>}
+            {showArchived && <div className="mt-1 space-y-0.5 opacity-75">{archived.map((s) => <Row key={s.id} s={s} active={s.id === currentId} onOpen={onOpen} onMenu={setMenu} menuOpen={menu?.id === s.id} />)}</div>}
           </div>
         )}
       </div>
       <UsagePanel />
+      <SessionMenu at={menu} onClose={() => setMenu(null)} />
     </div>
   );
 }

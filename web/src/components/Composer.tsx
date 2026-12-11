@@ -1,12 +1,37 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
 import { ArrowUp, Square, ImagePlus, X, Shield, Cpu } from 'lucide-react';
-import type { AgentInfo, SessionMeta } from '../../../shared/types';
-import { actions, toast, uploadImage } from '../store';
+import type { AgentInfo, SessionMeta, SlashCommand } from '../../../shared/types';
+import { actions, api, toast, uploadImage } from '../store';
 import { Select } from './ui';
 
 const isTouch = typeof window !== 'undefined' && matchMedia('(pointer: coarse)').matches;
 const drafts = new Map<string, string>();
+const commandCache = new Map<string, { at: number; list: SlashCommand[] }>();
+
+/** the session's "/" commands, fetched when the user first types "/" */
+function useCommands(session: SessionMeta, wanted: boolean) {
+  const [list, setList] = useState<SlashCommand[] | null>(() => commandCache.get(session.id)?.list ?? null);
+  const [loading, setLoading] = useState(false);
+  useEffect(() => { setList(commandCache.get(session.id)?.list ?? null); }, [session.id]);
+  useEffect(() => {
+    if (!wanted) return;
+    const hit = commandCache.get(session.id);
+    if (hit && Date.now() - hit.at < 5 * 60_000) return;
+    let gone = false;
+    setLoading(true);
+    api<SlashCommand[]>(`/api/sessions/${session.id}/commands`)
+      .then((l) => { commandCache.set(session.id, { at: Date.now(), list: l }); if (!gone) setList(l); })
+      .catch(() => {
+        // older server: fall back to the names the agent reported
+        const l = (session.slashCommands ?? []).map((name) => ({ name }));
+        if (!gone) setList(l);
+      })
+      .finally(() => { if (!gone) setLoading(false); });
+    return () => { gone = true; };
+  }, [wanted, session.id]);
+  return { list: list ?? [], loading };
+}
 
 export function Composer({ session, info }: { session: SessionMeta; info?: AgentInfo }) {
   const [text, setText] = useState(() => drafts.get(session.id) ?? '');
@@ -26,12 +51,31 @@ export function Composer({ session, info }: { session: SessionMeta; info?: Agent
     el.style.height = Math.min(el.scrollHeight, window.innerHeight * 0.4) + 'px';
   }, [text]);
 
+  const typingCommand = text.startsWith('/') && !/\s/.test(text);
+  const commands = useCommands(session, typingCommand);
   const slash = useMemo(() => {
-    if (!text.startsWith('/') || text.includes(' ') || text.includes('\n')) return [];
+    if (!typingCommand) return [];
     const q = text.slice(1).toLowerCase();
-    return (session.slashCommands ?? []).filter((c) => c.toLowerCase().startsWith(q)).slice(0, 8);
-  }, [text, session.slashCommands]);
-  useEffect(() => setSlashIdx(0), [slash.length]);
+    const starts = commands.list.filter((c) => c.name.toLowerCase().startsWith(q));
+    const contains = commands.list.filter((c) => !c.name.toLowerCase().startsWith(q) && c.name.toLowerCase().includes(q));
+    return [...starts, ...contains].slice(0, 50);
+  }, [text, typingCommand, commands.list]);
+  useEffect(() => setSlashIdx(0), [text]);
+  const slashList = useRef<HTMLDivElement>(null);
+  useEffect(() => { slashList.current?.querySelector('[data-active]')?.scrollIntoView({ block: 'nearest' }); }, [slashIdx]);
+
+  /** pick a command: one without required arguments runs right away (once fully typed), otherwise wait for them */
+  function pickCommand(c: SlashCommand, run: boolean) {
+    const optional = !c.hint || c.hint.startsWith('[') || /optional/i.test(c.hint);
+    if (run && (!c.hint || (optional && text.slice(1) === c.name))) {
+      actions.send(session.id, '/' + c.name);
+      setText('');
+      drafts.delete(session.id);
+      return;
+    }
+    setText('/' + c.name + ' ');
+    ta.current?.focus();
+  }
 
   async function addFiles(files: FileList | File[]) {
     for (const f of Array.from(files)) {
@@ -60,12 +104,16 @@ export function Composer({ session, info }: { session: SessionMeta; info?: Agent
 
   return (
     <div className="relative mx-auto w-full max-w-[860px] px-3 pb-3 sm:px-6 sm:pb-5">
-      {slash.length > 0 && (
-        <div className="absolute bottom-full left-3 right-3 mb-1 overflow-hidden rounded-card border border-line bg-surface p-1 shadow-card sm:left-6 sm:right-auto sm:min-w-[300px]">
+      {typingCommand && (slash.length > 0 || commands.loading) && (
+        <div ref={slashList} className="absolute bottom-full left-3 right-3 mb-1 max-h-[min(360px,45vh)] overflow-y-auto rounded-card border border-line bg-surface p-1 shadow-card sm:left-6 sm:right-6">
+          {!slash.length && <div className="px-3 py-2 text-[13px] text-faint">명령을 불러오는 중…</div>}
           {slash.map((c, i) => (
-            <button key={c} onMouseDown={(e) => { e.preventDefault(); setText('/' + c + ' '); ta.current?.focus(); }}
-              className={clsx('block w-full rounded-[8px] px-3 py-1.5 text-left font-mono text-[13px]', i === slashIdx ? 'bg-tint' : 'hover:bg-tint')}>
-              /{c}
+            <button key={c.name} data-active={i === slashIdx || undefined}
+              onMouseEnter={() => setSlashIdx(i)}
+              onMouseDown={(e) => { e.preventDefault(); pickCommand(c, true); }}
+              className={clsx('flex w-full items-baseline gap-3 rounded-[8px] px-3 py-1.5 text-left', i === slashIdx ? 'bg-tint' : 'hover:bg-tint')}>
+              <span className="shrink-0 font-mono text-[13px] text-fg">/{c.name}{c.hint && <span className="ml-1.5 text-faint">{c.hint}</span>}</span>
+              {c.description && <span className="min-w-0 truncate text-[12.5px] text-faint">{c.description}</span>}
             </button>
           ))}
         </div>
@@ -100,7 +148,11 @@ export function Composer({ session, info }: { session: SessionMeta; info?: Agent
             if (slash.length) {
               if (e.key === 'ArrowDown') { e.preventDefault(); setSlashIdx((i) => (i + 1) % slash.length); return; }
               if (e.key === 'ArrowUp') { e.preventDefault(); setSlashIdx((i) => (i - 1 + slash.length) % slash.length); return; }
-              if (e.key === 'Tab') { e.preventDefault(); setText('/' + slash[slashIdx] + ' '); return; }
+              if (e.key === 'Tab') { e.preventDefault(); pickCommand(slash[slashIdx], false); return; }
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                e.preventDefault(); pickCommand(slash[slashIdx], true); return;
+              }
+              if (e.key === 'Escape') { e.preventDefault(); setText(''); return; }
             }
             // Korean/Japanese IME: Enter while composing must not send
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229 && !isTouch) {

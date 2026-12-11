@@ -26,6 +26,8 @@ export interface SessionMeta {
   gitBranch?: string;
   usage?: { inputTokens?: number; outputTokens?: number; costUsd?: number; contextTokens?: number; contextWindow?: number };
   slashCommands?: string[];
+  /** pinned to the top of the session list */
+  pinned?: boolean;
   /** when turns made outside AgentDeck (e.g. the same conversation in a terminal) last showed up */
   externalAt?: number;
   /** position in the agent's own transcript up to which AgentDeck has shown everything */
@@ -217,4 +219,12 @@ export interface ExistingSession {
   cwd?: string;
   updatedAt: number;
   gitBranch?: string;
+}
+
+/** a "/" command the agent understands */
+export interface SlashCommand {
+  name: string;
+  description?: string;
+  /** argument hint, e.g. "<model>" */
+  hint?: string;
 }
