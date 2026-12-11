@@ -210,6 +210,8 @@ class ClaudeRuntime implements AgentRuntime {
   private tr: ClaudeTranslator;
   /** whether the running CLI was started allowing bypassPermissions (refused when running as root) */
   private bypassAllowed = false;
+  /** true only when an API key pays per token; with a claude.ai subscription the SDK's dollar figure is just an estimate */
+  private apiBilled = false;
 
   constructor(private meta: SessionMeta, private sink: AgentSink, private bin?: string) {
     this.tr = new ClaudeTranslator((b) => this.sink.emit(b));
@@ -271,6 +273,7 @@ class ClaudeRuntime implements AgentRuntime {
       case 'system':
         if (m.subtype === 'init') {
           this.meta.agentSessionId = m.session_id;
+          this.apiBilled = !!m.apiKeySource && m.apiKeySource !== 'none';
           this.sink.patchMeta({
             agentSessionId: m.session_id, model: m.model, mode: m.permissionMode,
             slashCommands: (m.slash_commands ?? []).filter((c: string) => !(m.terminal_slash_commands ?? []).includes(c)),
@@ -306,11 +309,11 @@ class ClaudeRuntime implements AgentRuntime {
           kind: 'turn_end', status,
           error: status === 'failed' ? (m.errors?.join('\n') || m.result || m.subtype) : undefined,
           durationMs: m.duration_ms ?? Date.now() - this.turnStartedAt,
-          costUsd: m.total_cost_usd, inputTokens: inTok, outputTokens: usage.output_tokens,
+          costUsd: this.apiBilled ? m.total_cost_usd : undefined, inputTokens: inTok, outputTokens: usage.output_tokens,
         });
         this.running = false;
         this.interrupting = false;
-        this.sink.patchMeta({ usage: { costUsd: m.total_cost_usd, inputTokens: inTok, outputTokens: usage.output_tokens } });
+        this.sink.patchMeta({ usage: { costUsd: this.apiBilled ? m.total_cost_usd : undefined, inputTokens: inTok, outputTokens: usage.output_tokens } });
         this.sink.setState(this.pending.size ? 'waiting' : 'idle');
         break;
       }
