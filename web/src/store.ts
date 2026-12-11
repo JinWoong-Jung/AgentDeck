@@ -147,6 +147,7 @@ function onServer(msg: ServerMsg) {
       break;
     }
     case 'session':
+      desktopNotify(get().sessions[msg.session.id], msg.session);
       set((s) => ({ sessions: { ...s.sessions, [msg.session.id]: msg.session } }));
       break;
     case 'session_removed':
@@ -173,6 +174,25 @@ function onServer(msg: ServerMsg) {
       toast(msg.message, 'error');
       break;
   }
+}
+
+// In the Mac app there is no service worker push, so use plain notifications.
+const isDesktop = !!(window as any).agentdeck?.desktop;
+function desktopNotify(prev: SessionMeta | undefined, next: SessionMeta) {
+  if (!isDesktop || !prev || typeof Notification === 'undefined') return;
+  const watching = document.visibilityState === 'visible' && document.hasFocus() && get().currentId === next.id;
+  if (watching) return;
+  let body = '';
+  if (next.pending > prev.pending) body = '승인이 필요해요';
+  else if (prev.state === 'running' && next.state === 'idle') body = '작업을 마쳤어요';
+  else if (prev.state !== 'error' && next.state === 'error') body = '오류로 멈췄어요';
+  if (!body) return;
+  const show = () => {
+    const n = new Notification(next.title || 'AgentDeck', { body, tag: next.id, silent: false });
+    n.onclick = () => { window.focus(); history.pushState(null, '', `/s/${next.id}`); dispatchEvent(new PopStateEvent('popstate')); };
+  };
+  if (Notification.permission === 'granted') show();
+  else if (Notification.permission === 'default') Notification.requestPermission().then((p) => p === 'granted' && show());
 }
 
 function applyEvent(sid: string, ev: LiveEvent & { seq?: number }) {

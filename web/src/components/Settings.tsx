@@ -16,6 +16,7 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
   const [busy, setBusy] = useState(false);
   const standalone = matchMedia('(display-mode: standalone)').matches || (navigator as any).standalone;
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
+  const desktop = !!(window as any).agentdeck?.desktop;
 
   useEffect(() => { if (open) pushState().then(setPush); }, [open]);
   useEffect(() => { localStorage.setItem('theme', theme); applyTheme(theme); }, [theme]);
@@ -34,6 +35,16 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
       <div className="space-y-6 p-5">
         <section>
           <h3 className="mb-2 text-[13px] font-semibold text-muted">알림</h3>
+          {desktop ? (
+            <div className="flex items-center gap-3 rounded-ctl border border-line p-3.5">
+              <Bell size={18} className="text-ok" />
+              <div className="min-w-0 flex-1 text-[13.5px]">
+                <div className="font-medium">승인 요청 · 작업 완료 알림</div>
+                <div className="text-[12.5px] text-faint">앱이 켜져 있는 동안 macOS 알림으로 알려 드려요</div>
+              </div>
+              <Button size="sm" variant="outline" onClick={() => Notification.requestPermission().then((p) => toast(p === 'granted' ? '알림이 허용되었습니다' : '시스템 설정에서 알림을 허용해 주세요'))}>확인</Button>
+            </div>
+          ) : (
           <div className="rounded-ctl border border-line p-3.5">
             <div className="flex items-center gap-3">
               {push === 'on' ? <Bell size={18} className="text-ok" /> : <BellOff size={18} className="text-faint" />}
@@ -54,6 +65,7 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
                 className="mt-2 flex items-center gap-1.5 text-[12.5px] text-muted hover:text-fg"><Send size={13} /> 테스트 알림 보내기</button>
             )}
           </div>
+          )}
         </section>
 
         <section>

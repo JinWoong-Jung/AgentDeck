@@ -1,0 +1,60 @@
+{
+  "name": "agentdeck-desktop",
+  "productName": "AgentDeck",
+  "version": "0.1.0",
+  "description": "AgentDeck desktop: Claude Code + Codex on your Mac and your servers",
+  "main": "main.cjs",
+  "author": "JinWoong Jung",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "prepare-bundle": "node scripts/prepare.cjs",
+    "start": "npm run prepare-bundle && electron .",
+    "dist": "npm run prepare-bundle && electron-builder --mac --arm64 --publish never"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.341",
+    "@openai/codex": "0.177.1",
+    "web-push": "^3.6.7",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "io.github.jinwoongjung.agentdeck",
+    "productName": "AgentDeck",
+    "artifactName": "AgentDeck-${version}-mac-${arch}.${ext}",
+    "asar": false,
+    "directories": { "output": "release", "buildResources": "build" },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "launcher.html",
+      "package.json",
+      "bundle/**",
+      "node_modules/**",
+      "!node_modules/@anthropic-ai/claude-agent-sdk-*/**",
+      "!node_modules/@openai/codex-*/**"
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": [
+        { "target": "dmg", "arch": ["arm64"] },
+        { "target": "zip", "arch": ["arm64"] }
+      ],
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "minimumSystemVersion": "12.0"
+    },
+    "dmg": {
+      "title": "AgentDeck ${version}",
+      "contents": [
+        { "x": 150, "y": 190 },
+        { "x": 390, "y": 190, "type": "link", "path": "/Applications" }
+      ]
+    }
+  }
+}

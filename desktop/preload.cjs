@@ -1,0 +1,18 @@
+// Runs in every window. Server pages only learn that they are inside the desktop app;
+// the server-management API is exposed to the local launcher page alone.
+const { contextBridge, ipcRenderer } = require('electron');
+
+const isLauncher = location.protocol === 'file:';
+
+contextBridge.exposeInMainWorld('agentdeck', {
+  desktop: true,
+  platform: process.platform,
+  ...(isLauncher ? {
+    list: () => ipcRenderer.invoke('servers:list'),
+    save: (s) => ipcRenderer.invoke('servers:save', s),
+    remove: (id) => ipcRenderer.invoke('servers:remove', id),
+    connect: (id) => ipcRenderer.invoke('servers:connect', id),
+    startRemote: (id) => ipcRenderer.invoke('servers:startRemote', id),
+    onStatus: (cb) => ipcRenderer.on('servers:status', (_e, s) => cb(s)),
+  } : {}),
+});
