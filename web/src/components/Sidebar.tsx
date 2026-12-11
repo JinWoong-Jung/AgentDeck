@@ -1,0 +1,123 @@
+import { useMemo, useState } from 'react';
+import clsx from 'clsx';
+import { Plus, Settings, Archive, Search, WifiOff } from 'lucide-react';
+import type { AgentKind, SessionMeta } from '../../../shared/types';
+import { useStore } from '../store';
+import { AgentMark, StatusDot, basename, relTime, stateText } from './ui';
+
+export function Logo() {
+  return (
+    <div className="flex items-center gap-2">
+      <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden>
+        <rect x="2" y="2" width="28" height="28" rx="8" fill="var(--ink)" />
+        <rect x="8" y="9" width="16" height="3.2" rx="1.6" fill="var(--claude)" />
+        <rect x="8" y="14.4" width="11" height="3.2" rx="1.6" fill="var(--codex)" />
+        <rect x="8" y="19.8" width="14" height="3.2" rx="1.6" fill="var(--ink-fg)" opacity=".55" />
+      </svg>
+      <span className="text-[15.5px] font-semibold tracking-tight">AgentDeck</span>
+    </div>
+  );
+}
+
+function Row({ s, active, onOpen }: { s: SessionMeta; active: boolean; onOpen: (id: string) => void }) {
+  return (
+    <button onClick={() => onOpen(s.id)}
+      className={clsx('group flex w-full items-start gap-2.5 rounded-ctl px-2.5 py-2 text-left transition-colors',
+        active ? 'bg-surface shadow-soft' : 'hover:bg-tint')}>
+      <span className="mt-[3px]"><AgentMark agent={s.agent} size={14} /></span>
+      <span className="min-w-0 flex-1">
+        <span className={clsx('block truncate text-[13.5px]', s.unread || s.pending ? 'font-semibold' : 'font-medium')}>{s.title}</span>
+        <span className="flex items-center gap-1.5 text-[11.5px] text-faint">
+          <StatusDot s={s} className="size-1.5" />
+          <span className={clsx(s.pending ? 'text-warn' : s.state === 'running' && 'text-ok')}>{stateText(s)}</span>
+          <span>·</span>
+          <span className="truncate">{basename(s.cwd)}</span>
+          <span className="ml-auto shrink-0">{relTime(s.updatedAt)}</span>
+        </span>
+      </span>
+    </button>
+  );
+}
+
+export function Sidebar({ currentId, onOpen, onNew, onSettings }: {
+  currentId: string | null; onOpen: (id: string) => void; onNew: () => void; onSettings: () => void;
+}) {
+  const sessions = useStore((s) => s.sessions);
+  const conn = useStore((s) => s.conn);
+  const [filter, setFilter] = useState<'all' | AgentKind>('all');
+  const [q, setQ] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
+
+  const { needs, active, recent, archived } = useMemo(() => {
+    const all = Object.values(sessions)
+      .filter((s) => filter === 'all' || s.agent === filter)
+      .filter((s) => !q || (s.title + ' ' + s.cwd).toLowerCase().includes(q.toLowerCase()))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const live = all.filter((s) => !s.archived);
+    return {
+      needs: live.filter((s) => s.pending > 0 || s.state === 'waiting'),
+      active: live.filter((s) => !(s.pending > 0 || s.state === 'waiting') && (s.state === 'running' || s.state === 'starting')),
+      recent: live.filter((s) => !(s.pending > 0 || s.state === 'waiting') && s.state !== 'running' && s.state !== 'starting'),
+      archived: all.filter((s) => s.archived),
+    };
+  }, [sessions, filter, q]);
+
+  const Section = ({ title, items, accent }: { title: string; items: SessionMeta[]; accent?: string }) =>
+    items.length ? (
+      <div className="mb-3">
+        <div className={clsx('mb-1 px-2.5 text-[11px] font-semibold uppercase tracking-[0.06em]', accent ?? 'text-faint')}>
+          {title} <span className="font-normal opacity-70">{items.length}</span>
+        </div>
+        <div className="space-y-0.5">{items.map((s) => <Row key={s.id} s={s} active={s.id === currentId} onOpen={onOpen} />)}</div>
+      </div>
+    ) : null;
+
+  return (
+    <div className="flex h-full flex-col bg-surface-2">
+      <div className="pt-safe px-3 pb-2">
+        <div className="flex h-12 items-center justify-between px-1">
+          <Logo />
+          <div className="flex items-center gap-1">
+            {conn !== 'open' && <span title="서버 연결 끊김 · 재연결 중" className="text-warn"><WifiOff size={15} /></span>}
+            <button onClick={onSettings} className="grid size-8 place-items-center rounded-[9px] text-muted hover:bg-tint hover:text-fg" title="설정"><Settings size={17} /></button>
+          </div>
+        </div>
+        <button onClick={onNew}
+          className="flex h-10 w-full items-center justify-center gap-2 rounded-ctl bg-ink text-[14px] font-medium text-ink-fg transition-colors hover:bg-ink-hover">
+          <Plus size={17} /> 새 세션
+        </button>
+        <div className="mt-2.5 flex items-center gap-1.5">
+          <div className="flex flex-1 items-center gap-1.5 rounded-[9px] border border-line bg-surface px-2.5">
+            <Search size={14} className="shrink-0 text-faint" />
+            <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="검색"
+              className="h-8 w-full min-w-0 bg-transparent text-[13px] outline-none placeholder:text-faint" />
+          </div>
+          <div className="flex rounded-[9px] border border-line bg-surface p-0.5">
+            {(['all', 'claude', 'codex'] as const).map((f) => (
+              <button key={f} onClick={() => setFilter(f)} title={f}
+                className={clsx('grid h-7 min-w-7 place-items-center rounded-[7px] px-1.5 text-[11.5px] font-medium', filter === f ? 'bg-tint text-fg' : 'text-faint hover:text-fg')}>
+                {f === 'all' ? '전체' : <AgentMark agent={f} size={13} />}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
+        <Section title="응답 필요" items={needs} accent="text-warn" />
+        <Section title="작업 중" items={active} accent="text-ok" />
+        <Section title="최근" items={recent} />
+        {!needs.length && !active.length && !recent.length && (
+          <div className="px-3 py-10 text-center text-[13px] text-faint">{q ? '검색 결과가 없습니다' : '아직 세션이 없습니다'}</div>
+        )}
+        {archived.length > 0 && (
+          <div className="mt-2">
+            <button onClick={() => setShowArchived((v) => !v)} className="flex items-center gap-1.5 px-2.5 py-1 text-[12px] text-faint hover:text-fg">
+              <Archive size={13} /> 보관됨 {archived.length}
+            </button>
+            {showArchived && <div className="mt-1 space-y-0.5 opacity-75">{archived.map((s) => <Row key={s.id} s={s} active={s.id === currentId} onOpen={onOpen} />)}</div>}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

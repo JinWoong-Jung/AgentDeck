@@ -1,0 +1,21 @@
+# systemd user unit. Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/agentdeck.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now agentdeck
+#   sudo loginctl enable-linger $USER   # keep running after you log out
+[Unit]
+Description=AgentDeck (Claude Code + Codex web UI)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/AgentDeck
+ExecStart=/usr/bin/env node server/dist/server/src/index.js
+Restart=on-failure
+RestartSec=3
+# Agents inherit this environment (PATH for git, python, conda, etc.)
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Environment=AGENTDECK_CWD=%h/projects
+
+[Install]
+WantedBy=default.target

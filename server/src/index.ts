@@ -1,0 +1,321 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, extname, join, normalize, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { homedir } from 'node:os';
+import { WebSocketServer, WebSocket } from 'ws';
+import type { AgentKind, ClientMsg, CreateSessionReq, ServerMsg } from '../../shared/types.js';
+import { loadConfig } from './config.js';
+import { Store } from './store.js';
+import { SessionManager } from './sessions.js';
+import { ClaudeDriver } from './adapters/claude.js';
+import { CodexDriver } from './adapters/codex.js';
+import { FakeDriver } from './adapters/fake.js';
+import type { AgentDriver, Attachment } from './adapters/base.js';
+import { Push } from './push.js';
+import { expandPath, gitStatus, listDir, readText } from './fsapi.js';
+
+const VERSION = '0.1.0';
+const cfg = loadConfig();
+const store = new Store(cfg.dataDir);
+const uploadsDir = join(cfg.dataDir, 'uploads');
+mkdirSync(uploadsDir, { recursive: true, mode: 0o700 });
+
+const here = dirname(fileURLToPath(import.meta.url));
+// dist/server/src -> project root; src -> project root
+const root = [resolve(here, '../../../..'), resolve(here, '../..')].find((p) => existsSync(join(p, 'web'))) ?? process.cwd();
+const webDist = join(root, 'web', 'dist');
+
+const realDrivers: Record<AgentKind, AgentDriver> = {
+  claude: new ClaudeDriver(cfg.claudeBin),
+  codex: new CodexDriver(cfg.codexBin),
+};
+const drivers: Record<AgentKind, AgentDriver> = process.env.AGENTDECK_FAKE_AGENTS === '1'
+  ? { claude: new FakeDriver('claude', realDrivers.claude), codex: new FakeDriver('codex', realDrivers.codex) }
+  : realDrivers;
+
+// ---------------- websocket hub ----------------
+interface Client { ws: WebSocket; subs: Set<string>; focus: string | null; visible: boolean }
+const clients = new Set<Client>();
+
+function send(c: Client, msg: ServerMsg) {
+  if (c.ws.readyState === WebSocket.OPEN) c.ws.send(JSON.stringify(msg));
+}
+
+function broadcast(msg: ServerMsg, sessionId?: string) {
+  for (const c of clients) {
+    if (sessionId && !c.subs.has(sessionId)) continue;
+    send(c, msg);
+  }
+}
+
+const MIME_EXT: Record<string, string> = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp' };
+function resolveUpload(id: string): Attachment | undefined {
+  if (!/^[a-f0-9-]{36}\.(png|jpg|gif|webp)$/.test(id)) return undefined;
+  const p = join(uploadsDir, id);
+  if (!existsSync(p)) return undefined;
+  const mime = Object.entries(MIME_EXT).find(([, e]) => id.endsWith(e))?.[0] ?? 'image/png';
+  return { path: p, mime };
+}
+
+const push = new Push(cfg);
+push.isWatched = (sid) => [...clients].some((c) => c.visible && c.focus === sid);
+const sessions = new SessionManager(store, drivers, broadcast, push, resolveUpload);
+
+// ---------------- auth ----------------
+const tokenHash = createHash('sha256').update(cfg.token).digest('hex');
+const COOKIE = 'agentdeck';
+
+function cookieOk(req: IncomingMessage): boolean {
+  const raw = req.headers.cookie ?? '';
+  const m = raw.split(/;\s*/).find((c) => c.startsWith(COOKIE + '='));
+  if (!m) return false;
+  const v = Buffer.from(m.slice(COOKIE.length + 1));
+  const want = Buffer.from(tokenHash);
+  return v.length === want.length && timingSafeEqual(v, want);
+}
+
+function tokenOk(t: unknown): boolean {
+  if (typeof t !== 'string') return false;
+  const a = Buffer.from(createHash('sha256').update(t).digest('hex'));
+  return timingSafeEqual(a, Buffer.from(tokenHash));
+}
+
+function setCookie(req: IncomingMessage, res: ServerResponse) {
+  const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `${COOKIE}=${tokenHash}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${60 * 60 * 24 * 365}${secure}`);
+}
+
+// ---------------- http helpers ----------------
+function json(res: ServerResponse, code: number, body: unknown) {
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+
+async function readBody(req: IncomingMessage, limit = 1024 * 1024): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > limit) throw Object.assign(new Error('body too large'), { status: 413 });
+    chunks.push(c as Buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function readJson<T = any>(req: IncomingMessage): Promise<T> {
+  const b = await readBody(req);
+  return b.length ? JSON.parse(b.toString('utf8')) : ({} as T);
+}
+
+const STATIC_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json',
+  '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
+};
+
+function serveFile(res: ServerResponse, file: string, cache: string) {
+  const type = STATIC_TYPES[extname(file)] ?? 'application/octet-stream';
+  res.writeHead(200, { 'content-type': type, 'cache-control': cache, 'x-content-type-options': 'nosniff' });
+  createReadStream(file).pipe(res);
+}
+
+function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string) {
+  if (!existsSync(webDist)) {
+    res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('web/dist not found. Run `npm run build` first.');
+    return;
+  }
+  const rel = normalize(decodeURIComponent(pathname)).replace(/^(\.\.[/\\])+/, '');
+  const file = join(webDist, rel);
+  if (file.startsWith(webDist) && existsSync(file) && statSync(file).isFile()) {
+    const immutable = rel.startsWith('/assets/');
+    return serveFile(res, file, immutable ? 'public, max-age=31536000, immutable' : 'no-cache');
+  }
+  serveFile(res, join(webDist, 'index.html'), 'no-cache');
+}
+
+// ---------------- routes ----------------
+let failedLogins = 0;
+
+async function handle(req: IncomingMessage, res: ServerResponse) {
+  const url = new URL(req.url ?? '/', 'http://x');
+  const p = url.pathname;
+  const method = req.method ?? 'GET';
+
+  // pairing link: /login?token=...  (used by the QR code / link printed at startup)
+  if (p === '/login' && method === 'GET' && url.searchParams.get('token')) {
+    if (tokenOk(url.searchParams.get('token'))) {
+      setCookie(req, res);
+      res.writeHead(302, { location: '/' });
+      return res.end();
+    }
+    res.writeHead(302, { location: '/?login=failed' });
+    return res.end();
+  }
+
+  if (p === '/api/login' && method === 'POST') {
+    const body = await readJson(req);
+    if (tokenOk(body.token)) { failedLogins = 0; setCookie(req, res); return json(res, 200, { ok: true }); }
+    failedLogins++;
+    await new Promise((r) => setTimeout(r, Math.min(5000, 300 * failedLogins)));
+    return json(res, 401, { error: '토큰이 올바르지 않습니다' });
+  }
+
+  if (!p.startsWith('/api/')) return serveStatic(req, res, p);
+  if (!cookieOk(req)) return json(res, 401, { error: 'unauthorized' });
+
+  if (p === '/api/logout' && method === 'POST') {
+    res.setHeader('Set-Cookie', `${COOKIE}=; Path=/; Max-Age=0`);
+    return json(res, 200, { ok: true });
+  }
+  if (p === '/api/me') return json(res, 200, { ok: true, version: VERSION, defaultCwd: cfg.defaultCwd, home: homedir(), vapidKey: push.publicKey });
+
+  if (p === '/api/agents') {
+    const infos = await Promise.all(Object.values(drivers).map((d) => d.info()));
+    return json(res, 200, infos);
+  }
+
+  if (p === '/api/sessions' && method === 'GET') return json(res, 200, sessions.list());
+  if (p === '/api/sessions' && method === 'POST') {
+    const body = await readJson<CreateSessionReq>(req);
+    body.cwd = expandPath(body.cwd, cfg.defaultCwd);
+    return json(res, 200, await sessions.create(body));
+  }
+  const sm = p.match(/^\/api\/sessions\/([\w-]+)$/);
+  if (sm) {
+    if (!sessions.get(sm[1])) return json(res, 404, { error: 'not found' });
+    if (method === 'PATCH') { sessions.patch(sm[1], await readJson(req)); return json(res, 200, sessions.get(sm[1])); }
+    if (method === 'DELETE') { sessions.remove(sm[1]); return json(res, 200, { ok: true }); }
+  }
+
+  if (p === '/api/existing') {
+    const agent = url.searchParams.get('agent') as AgentKind;
+    const cwd = url.searchParams.get('cwd') ? expandPath(url.searchParams.get('cwd')!, cfg.defaultCwd) : undefined;
+    if (!drivers[agent]) return json(res, 400, { error: 'agent?' });
+    return json(res, 200, await drivers[agent].listExisting(cwd));
+  }
+
+  if (p === '/api/fs/list') {
+    const path = expandPath(url.searchParams.get('path') ?? undefined, cfg.defaultCwd);
+    return json(res, 200, listDir(path, url.searchParams.get('files') === '1', url.searchParams.get('hidden') === '1'));
+  }
+  if (p === '/api/fs/read') {
+    return json(res, 200, readText(expandPath(url.searchParams.get('path') ?? '', cfg.defaultCwd)));
+  }
+  if (p === '/api/git') {
+    const sid = url.searchParams.get('session');
+    const cwd = sid ? sessions.get(sid)?.cwd : expandPath(url.searchParams.get('cwd') ?? '', cfg.defaultCwd);
+    if (!cwd) return json(res, 404, { error: 'no cwd' });
+    return json(res, 200, await gitStatus(cwd));
+  }
+
+  if (p === '/api/upload' && method === 'POST') {
+    const type = String(req.headers['content-type'] ?? '').split(';')[0];
+    const ext = MIME_EXT[type];
+    if (!ext) return json(res, 415, { error: '이미지(png/jpg/gif/webp)만 올릴 수 있습니다' });
+    const buf = await readBody(req, 15 * 1024 * 1024);
+    const id = randomUUID() + ext;
+    writeFileSync(join(uploadsDir, id), buf, { mode: 0o600 });
+    return json(res, 200, { id });
+  }
+  const um = p.match(/^\/api\/uploads\/([\w.-]+)$/);
+  if (um) {
+    const a = resolveUpload(um[1]);
+    if (!a) return json(res, 404, { error: 'not found' });
+    res.writeHead(200, { 'content-type': a.mime, 'cache-control': 'private, max-age=31536000, immutable' });
+    return createReadStream(a.path).pipe(res);
+  }
+
+  if (p === '/api/push/subscribe' && method === 'POST') { push.subscribe(await readJson(req)); return json(res, 200, { ok: true }); }
+  if (p === '/api/push/unsubscribe' && method === 'POST') { push.unsubscribe((await readJson(req)).endpoint); return json(res, 200, { ok: true }); }
+  if (p === '/api/push/test' && method === 'POST') {
+    const s = sessions.list()[0];
+    push.notify(s ?? ({ id: 'test' } as any), 'AgentDeck', '알림이 정상적으로 동작합니다 ✓');
+    return json(res, 200, { ok: true });
+  }
+
+  return json(res, 404, { error: 'not found' });
+}
+
+const server = createServer((req, res) => {
+  handle(req, res).catch((e) => {
+    console.error('[http]', req.method, req.url, e?.message ?? e);
+    if (!res.headersSent) json(res, e?.status ?? 500, { error: String(e?.message ?? e) });
+    else res.end();
+  });
+});
+
+const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url ?? '/', 'http://x');
+  if (url.pathname !== '/ws' || !cookieOk(req)) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+});
+
+wss.on('connection', (ws) => {
+  const c: Client = { ws, subs: new Set(), focus: null, visible: true };
+  clients.add(c);
+  send(c, { t: 'hello', sessions: sessions.list(), version: VERSION });
+  let alive = true;
+  ws.on('pong', () => { alive = true; });
+  const ping = setInterval(() => {
+    if (!alive) { ws.terminate(); return; }
+    alive = false;
+    try { ws.ping(); } catch { /* ignore */ }
+  }, 30000);
+  ws.on('close', () => { clients.delete(c); clearInterval(ping); });
+  ws.on('message', async (data) => {
+    let msg: ClientMsg;
+    try { msg = JSON.parse(String(data)); } catch { return; }
+    try {
+      switch (msg.t) {
+        case 'ping': send(c, { t: 'pong' }); break;
+        case 'subscribe': {
+          c.subs.add(msg.sessionId);
+          const h = sessions.history(msg.sessionId);
+          const after = msg.afterSeq ?? 0;
+          send(c, { t: 'history', sessionId: msg.sessionId, events: h.events.filter((e) => e.seq > after), live: h.live });
+          break;
+        }
+        case 'unsubscribe': c.subs.delete(msg.sessionId); break;
+        case 'focus': c.focus = msg.sessionId; c.visible = msg.visible; break;
+        case 'send': await sessions.send(msg.sessionId, msg.text ?? '', msg.images ?? []); break;
+        case 'interrupt': await sessions.interrupt(msg.sessionId); break;
+        case 'permission':
+          sessions.answer(msg.sessionId, msg.reqId, { choice: msg.choice, message: msg.message, answers: msg.answers, nextMode: msg.nextMode });
+          break;
+        case 'set_mode': await sessions.setMode(msg.sessionId, msg.mode); break;
+        case 'set_model': await sessions.setModel(msg.sessionId, msg.model); break;
+        case 'mark_read': sessions.markRead(msg.sessionId); break;
+      }
+    } catch (e: any) {
+      send(c, { t: 'error', message: String(e?.message ?? e) });
+    }
+  });
+});
+
+server.listen(cfg.port, cfg.host, () => {
+  const base = `http://${cfg.host === '0.0.0.0' ? 'localhost' : cfg.host}:${cfg.port}`;
+  console.log(`\n  AgentDeck ${VERSION} listening on ${base}`);
+  console.log(`  data dir : ${cfg.dataDir}`);
+  console.log(`  login    : ${base}/login?token=${cfg.token}`);
+  console.log(`  (behind tailscale serve, open https://<machine>.<tailnet>.ts.net/login?token=… once on each device)\n`);
+});
+
+function shutdown() {
+  console.log('shutting down…');
+  sessions.shutdown();
+  for (const d of Object.values(drivers)) d.shutdown();
+  server.close();
+  setTimeout(() => process.exit(0), 500).unref();
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+// keep the server up if an agent library throws asynchronously
+process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));

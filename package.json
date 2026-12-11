@@ -1,0 +1,29 @@
+{
+  "name": "agentdeck",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-hosted web UI to drive Claude Code and Codex on your own server",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build:server": "tsc -p server/tsconfig.json",
+    "build:web": "cd web && npm run build",
+    "build": "npm run build:server && npm run build:web",
+    "start": "node server/dist/server/src/index.js",
+    "dev:server": "tsx watch server/src/index.ts",
+    "typecheck": "tsc -p server/tsconfig.json --noEmit && cd web && npx tsc --noEmit"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.341",
+    "@openai/codex": "0.177.1",
+    "web-push": "^3.6.7",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/web-push": "^3.6.4",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

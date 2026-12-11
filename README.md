@@ -1,0 +1,152 @@
+# AgentDeck
+
+내 서버에서 도는 **Claude Code**와 **Codex**를 브라우저·휴대폰에서 함께 쓰는 자체 호스팅 웹 UI입니다.
+claude.ai/code처럼 세션을 만들고, 진행 상황을 실시간으로 보고, 명령 실행·파일 수정을 승인할 수 있습니다. 차이점은 에이전트를 **Claude Code와 Codex 중에서 고를 수 있다**는 것입니다.
+
+```
+[브라우저 / 폰 PWA] ──HTTPS(Tailscale)──▶ [AgentDeck 서버 (Node)]
+                                           ├─ Claude Agent SDK  → claude (서버에 로그인된 계정)
+                                           └─ codex app-server  → codex  (서버에 로그인된 계정)
+```
+
+- tmux가 필요 없습니다. 서버 프로세스가 세션을 계속 붙잡고 있어서, 브라우저를 닫아도 작업이 이어집니다.
+- 서버의 `~/.claude`, `~/.codex`에 있는 로그인·설정(CLAUDE.md, AGENTS.md, MCP, 스킬)을 그대로 씁니다.
+- 기록은 `~/.agentdeck` 아래 일반 파일(JSON/JSONL)로 남습니다. 데이터베이스는 쓰지 않습니다.
+
+## 기능
+
+- 세션 목록: **응답 필요 / 작업 중 / 최근** 순으로 정리하고, Claude·Codex별로 거를 수 있습니다.
+- 실시간 스트리밍: 답변, 생각(reasoning), 명령 출력, 할 일(plan) 체크리스트
+- 승인 카드: 명령 실행과 파일 수정(diff 미리보기)을 허용하거나 거부합니다. "이 세션 동안 허용", "거부하고 지시하기"도 지원합니다.
+- Claude의 계획 승인(Plan 모드), 에이전트가 묻는 질문에 대한 선택형 답변
+- 작업 중에 보낸 메시지는 대기열에 들어갔다가 이어서 전달됩니다. 중단 버튼(Esc)도 있습니다.
+- 권한 모드와 모델을 세션 중에 바꿀 수 있습니다.
+  - Claude: Ask, Accept edits, Plan, Auto, Bypass
+  - Codex: Read only, Auto, Ask, Full access
+- 변경사항 패널: git diff, 변경된 파일 목록, 파일 탐색과 보기
+- **기존 세션 이어받기**: 터미널(tmux)에서 쓰던 Claude/Codex 세션을 불러와 이어서 작업합니다. 반대로 메뉴의 "터미널에서 이어가기"로 `claude --resume …`, `codex resume …` 명령을 복사할 수 있습니다.
+- 이미지 첨부(붙여넣기, 드래그)
+- 휴대폰 홈 화면 앱(PWA)과 **푸시 알림**(승인 요청, 작업 완료)
+- 라이트/다크 테마
+
+## 요구 사항
+
+- Linux 서버, Node.js 20 이상, git
+- 서버에 로그인된 Claude Code: `claude` 실행 후 `/login`, 또는 `ANTHROPIC_API_KEY` 설정
+- 서버에 로그인된 Codex: `codex login`
+- (권장) `bubblewrap`: Codex 샌드박스용. `sudo apt install bubblewrap`
+- 서버와 휴대폰·노트북에 [Tailscale](https://tailscale.com)
+
+Claude Agent SDK와 Codex CLI는 `package.json`에 버전을 고정해 함께 설치됩니다. 서버에 이미 설치된 바이너리를 쓰려면 `CLAUDE_BIN`, `CODEX_BIN`을 지정하세요.
+
+## 설치
+
+```bash
+git clone https://github.com/JinWoong-Jung/AgentDeck.git ~/AgentDeck
+cd ~/AgentDeck
+npm install
+(cd web && npm install)
+npm run build
+```
+
+## 실행
+
+```bash
+AGENTDECK_CWD=~/projects npm start
+```
+
+처음 실행하면 접속 토큰이 만들어지고, 아래처럼 로그인 링크가 출력됩니다.
+
+```
+AgentDeck 0.1.0 listening on http://127.0.0.1:8787
+login    : http://127.0.0.1:8787/login?token=…
+```
+
+토큰은 `~/.agentdeck/config.json`에 저장됩니다.
+
+## Tailscale로 외부에서 접속하기
+
+AgentDeck은 기본적으로 `127.0.0.1`에서만 열립니다. 바깥에서는 Tailscale이 HTTPS로 대신 열어 줍니다.
+
+```bash
+sudo tailscale serve --bg 8787
+tailscale serve status
+```
+
+`status`에 나오는 `https://<서버이름>.<tailnet>.ts.net` 주소로, 기기마다 한 번씩 아래 링크를 열면 로그인됩니다.
+
+```
+https://<서버이름>.<tailnet>.ts.net/login?token=<토큰>
+```
+
+- **iPhone**: Safari로 열고 공유 → 홈 화면에 추가. 그 앱 안에서 설정 → 알림 켜기(iOS 16.4 이상). 홈 화면 앱은 Safari와 저장소가 분리돼 있어서, 처음 한 번은 앱 안에서도 토큰을 입력해야 합니다.
+- **Android/데스크톱 Chrome**: 설정 → 알림 켜기
+
+> ⚠️ 이 웹은 서버의 셸 권한을 그대로 가집니다. `tailscale funnel`(공개 인터넷)로 열지 마세요.
+> 연구실 서버처럼 여러 사람이 쓰는 서버라면, 토큰이 있어야만 접속되므로 `config.json`이 남에게 보이지 않게 두세요(파일 권한은 600으로 만들어집니다).
+
+## 항상 켜 두기 (systemd)
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/agentdeck.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now agentdeck
+sudo loginctl enable-linger $USER   # 로그아웃해도 계속 실행
+journalctl --user -u agentdeck -f   # 로그 보기
+```
+
+conda나 pyenv 같은 환경이 필요하면 유닛 파일의 `Environment=PATH=…`에 경로를 추가하세요.
+
+## 설정
+
+환경변수 또는 `~/.agentdeck/config.json`으로 설정합니다.
+
+| 변수 | 기본값 | 설명 |
+|---|---|---|
+| `AGENTDECK_PORT` | `8787` | 포트 |
+| `AGENTDECK_HOST` | `127.0.0.1` | 바인드 주소 |
+| `AGENTDECK_CWD` | `~` | 폴더 선택 창이 처음 여는 위치 |
+| `AGENTDECK_HOME` | `~/.agentdeck` | 데이터 폴더 |
+| `AGENTDECK_TOKEN` | (자동 생성) | 접속 토큰 |
+| `CLAUDE_BIN` | SDK 내장 | 사용할 `claude` 실행 파일 경로 |
+| `CODEX_BIN` | npm 고정 버전 | 사용할 `codex` 실행 파일 경로 |
+
+## 업데이트
+
+```bash
+cd ~/AgentDeck && git pull && npm install && (cd web && npm install) && npm run build
+systemctl --user restart agentdeck
+```
+
+재시작하면 진행 중이던 턴은 중단됩니다. 대화 기록은 남아 있어서 다음 메시지부터 이어집니다.
+
+## 구조
+
+```
+shared/types.ts           두 에이전트를 하나로 맞춘 이벤트 형식과 WebSocket 프로토콜
+server/src/
+  index.ts                HTTP, WebSocket, 인증, 정적 파일
+  sessions.ts             세션 수명주기, 이벤트 저장·브로드캐스트, 알림
+  store.ts                ~/.agentdeck/sessions.json, events/<id>.jsonl
+  adapters/claude.ts      Claude Agent SDK → 공통 이벤트
+  adapters/codex.ts       codex app-server(JSON-RPC, stdio) → 공통 이벤트
+  adapters/fake.ts        개발용 가짜 에이전트 (AGENTDECK_FAKE_AGENTS=1)
+  push.ts, fsapi.ts       웹 푸시, 폴더·파일·git API
+web/src/                  React + Tailwind 프런트엔드
+```
+
+새 에이전트를 붙이려면 `AgentDriver` 인터페이스(`server/src/adapters/base.ts`)를 구현하면 됩니다.
+
+## 개발
+
+```bash
+AGENTDECK_FAKE_AGENTS=1 npm run dev:server   # API 없이 대본대로 움직이는 가짜 에이전트
+cd web && npm run dev                        # http://localhost:5173 (API는 8787로 프록시)
+```
+
+## 참고 및 주의
+
+- Codex `app-server`는 아직 실험 기능이라 버전마다 형식이 바뀔 수 있습니다. 그래서 `@openai/codex` 버전을 고정해 두었습니다. 올릴 때는 `npx codex app-server generate-ts --out /tmp/x`로 바뀐 점을 확인하세요.
+- Claude 쪽은 서버에 로그인된 계정을 그대로 씁니다. Anthropic은 claude.ai 구독 로그인을 서드파티 제품에 쓰는 것을 허용하지 않습니다. 개인 서버에서 본인만 쓰는 이 경우가 해당되는지는 최신 약관을 직접 확인하세요. 걱정되면 `ANTHROPIC_API_KEY`를 설정해 API 키로 쓰면 됩니다.
+- 같은 세션을 터미널과 AgentDeck에서 **동시에** 쓰면 기록이 꼬일 수 있습니다.
