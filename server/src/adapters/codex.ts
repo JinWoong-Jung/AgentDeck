@@ -53,6 +53,11 @@ interface Handler {
 }
 
 /** A single `codex app-server` child process speaking JSON-RPC over stdio. */
+function withTimeout<T>(p: Promise<T>, ms: number, msg: string): Promise<T> {
+  let t: NodeJS.Timeout | undefined;
+  return Promise.race([p, new Promise<T>((_, rej) => { t = setTimeout(() => rej(new Error(msg)), ms); })]).finally(() => clearTimeout(t));
+}
+
 class CodexServer {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private nextId = 1;
@@ -84,23 +89,29 @@ class CodexServer {
       const s = String(d).trim();
       if (s && /error|panic/i.test(s)) console.error('[codex]', s.slice(0, 500));
     });
+    const gone = (why: string) => {
+      if (this.proc !== proc) return;
+      this.proc = null; this.ready = null;
+      for (const [, w] of this.waiting) w.reject(new Error(why));
+      this.waiting.clear();
+      for (const h of this.handlers.values()) h.onDisconnect();
+    };
     proc.on('exit', (code, sig) => {
       console.error(`[codex] app-server exited (code=${code} signal=${sig})`);
-      if (this.proc === proc) {
-        this.proc = null; this.ready = null;
-        for (const [, w] of this.waiting) w.reject(new Error('codex app-server exited'));
-        this.waiting.clear();
-        for (const h of this.handlers.values()) h.onDisconnect();
-      }
+      gone('codex app-server exited');
     });
-    proc.on('error', (e) => { this.lastError = e.message; });
+    // a missing binary emits 'error' and never 'exit'
+    proc.on('error', (e: NodeJS.ErrnoException) => {
+      this.lastError = e.code === 'ENOENT' ? 'codex CLI를 찾을 수 없습니다 (npm i -g @openai/codex)' : e.message;
+      gone(this.lastError);
+    });
     const rl = createInterface({ input: proc.stdout });
     rl.on('line', (line) => { if (gen === this.generation) this.onLine(line); });
 
-    const init = await this.request('initialize', {
+    const init = await withTimeout(this.request('initialize', {
       clientInfo: { name: 'agentdeck', title: 'AgentDeck', version: '0.1.0' },
       capabilities: { experimentalApi: false, requestAttestation: false },
-    });
+    }), 30000, 'codex app-server did not start').catch((e) => { if (this.proc === proc) proc.kill(); throw e; });
     this.version = String(init?.userAgent ?? '').match(/\/([\d.]+)/)?.[1] ?? '';
     this.notify('initialized', undefined);
   }
@@ -509,7 +520,7 @@ export class CodexDriver implements AgentDriver {
       await this.server.ensure();
       if (!this.models) {
         try {
-          const r = await this.server.request('model/list', {});
+          const r = await withTimeout(this.server.request('model/list', {}), 20000, 'model/list timed out');
           this.models = (r?.data ?? []).filter((m: any) => !m.hidden).map((m: any) => ({
             id: m.model ?? m.id, label: m.displayName ?? m.model, description: m.description, isDefault: m.isDefault,
           }));

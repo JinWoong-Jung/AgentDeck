@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import {
   query, listSessions, getSessionMessages,
@@ -471,6 +471,12 @@ export class ClaudeDriver implements AgentDriver {
   constructor(private bin?: string) {}
 
   async info(): Promise<AgentInfo> {
+    if (this.bin && !existsSync(this.bin)) {
+      return {
+        agent: 'claude', available: false, error: 'claude CLI를 찾을 수 없습니다 (npm i -g @anthropic-ai/claude-code)',
+        models: FALLBACK_MODELS, modes: MODES, defaultMode: 'default',
+      };
+    }
     return {
       agent: 'claude', available: true,
       models: this.cachedModels ?? FALLBACK_MODELS,

@@ -30,23 +30,28 @@ export function loadConfig(): Config {
   if (existsSync(file)) {
     try { saved = JSON.parse(readFileSync(file, 'utf8')); } catch { /* rewritten below */ }
   }
+  // Only values that came from the file (plus a generated token) are written back:
+  // environment overrides such as a temporary port must not stick.
+  if (!saved.token && !process.env.AGENTDECK_TOKEN) saved.token = randomBytes(24).toString('base64url');
   const cfg: Config = {
     dataDir,
     host: process.env.AGENTDECK_HOST || saved.host || '127.0.0.1',
     port: Number(process.env.AGENTDECK_PORT || saved.port || 8787),
-    token: process.env.AGENTDECK_TOKEN || saved.token || randomBytes(24).toString('base64url'),
+    token: process.env.AGENTDECK_TOKEN || saved.token!,
     defaultCwd: expand(process.env.AGENTDECK_CWD || saved.defaultCwd || homedir()),
     claudeBin: process.env.CLAUDE_BIN || saved.claudeBin,
     codexBin: process.env.CODEX_BIN || saved.codexBin,
     vapid: saved.vapid,
   };
-  const { dataDir: _d, ...persist } = cfg;
-  writeFileSync(file, JSON.stringify(persist, null, 2), { mode: 0o600 });
+  writeFileSync(file, JSON.stringify({ port: 8787, ...saved }, null, 2), { mode: 0o600 });
   try { chmodSync(file, 0o600); } catch { /* ignore */ }
   return cfg;
 }
 
+/** Persist the VAPID keys without copying environment overrides into the file. */
 export function saveConfig(cfg: Config) {
-  const { dataDir: _d, ...persist } = cfg;
-  writeFileSync(join(cfg.dataDir, 'config.json'), JSON.stringify(persist, null, 2), { mode: 0o600 });
+  const file = join(cfg.dataDir, 'config.json');
+  let saved: Record<string, unknown> = {};
+  try { saved = JSON.parse(readFileSync(file, 'utf8')); } catch { /* fresh */ }
+  writeFileSync(file, JSON.stringify({ ...saved, vapid: cfg.vapid }, null, 2), { mode: 0o600 });
 }
