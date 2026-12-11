@@ -291,7 +291,7 @@ export const actions = {
   async createTeam(p: { name?: string; goal?: string; leadId?: string | null }) { return api<Team>('/api/teams', { json: p }); },
   async updateTeam(id: string, p: { name?: string; goal?: string; leadId?: string | null }) { return api<Team>(`/api/teams/${id}`, { method: 'PATCH', json: p }); },
   async removeTeam(id: string) { await api(`/api/teams/${id}`, { method: 'DELETE' }); },
-  async setMember(teamId: string, sessionId: string, p: { role?: string; task?: string; start?: boolean }) {
+  async setMember(teamId: string, sessionId: string, p: { role?: string; task?: string; start?: boolean; parentId?: string | null }) {
     return api<Team>(`/api/teams/${teamId}/members/${sessionId}`, { method: 'PUT', json: p });
   },
   async removeMember(teamId: string, sessionId: string) { return api<Team>(`/api/teams/${teamId}/members/${sessionId}`, { method: 'DELETE' }); },

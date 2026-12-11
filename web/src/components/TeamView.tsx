@@ -1,16 +1,18 @@
 // Team page: a team is built here from sessions that are already open. The main agent (lead) sits in the
-// middle, sub-agents around it, and hand-offs between them are drawn as live edges. Nodes can be dragged;
-// the canvas pans and zooms.
+// middle, sub-agents around it (a sub-agent can have sub-agents of its own), and hand-offs between them are
+// drawn as live edges. Nodes can be dragged; the canvas pans and zooms. Clicking a node opens its
+// conversation in a pane on the right.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
 import clsx from 'clsx';
 import {
   Plus, Maximize2, Minus, Square, Send, MoreHorizontal, ExternalLink, Pencil, Unlink, CornerDownLeft, Crown, AlertTriangle, Loader2,
-  ArrowLeft, Users, Trash2, Target, UserPlus,
+  ArrowLeft, Users, Trash2, Target, UserPlus, Maximize,
 } from 'lucide-react';
 import type { AgentKind, SessionMeta, Team, TeamMemberRef, TimelineEvent } from '../../../shared/types';
 import { useStore, actions, api, toast, watchSessions, goSession, teamOf, type LiveEvent } from '../store';
 import { AgentMark, Button, Modal, StatusDot, stateText, useDismiss, agentLabel, shortPath } from './ui';
 import { Composer } from './Composer';
+import { SessionView } from './SessionView';
 
 type Pt = { x: number; y: number };
 const LEAD_W = 300;
@@ -37,6 +39,34 @@ function plain(md: string) {
   return md.replace(/```[\s\S]*?```/g, ' ').replace(/^\s*([-*+]|\d+\.)\s+/gm, '').replace(/[#*_`>|]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+type Member = { s: SessionMeta; ref: TeamMemberRef };
+
+/**
+ * Who each member works under: its parent sub-agent, or the lead (null). A parent that is no longer
+ * shown (left the team, archived) hands its place to its own parent, the same way the server does.
+ */
+function managers(team: Team, members: Member[]): Map<string, string | null> {
+  const shown = new Set(members.map((m) => m.s.id));
+  const parentOf = new Map(team.members.map((m) => [m.sessionId, m.parentId]));
+  const out = new Map<string, string | null>();
+  for (const m of members) {
+    let p = m.ref.parentId;
+    for (let n = 0; p && !shown.has(p) && n < 50; n++) p = parentOf.get(p);
+    out.set(m.s.id, p && shown.has(p) && p !== m.s.id ? p : null);
+  }
+  return out;
+}
+
+/** members in tree order (each one followed by those under it), with their depth */
+function treeOrder(members: Member[], boss: Map<string, string | null>): { m: Member; depth: number }[] {
+  const out: { m: Member; depth: number }[] = [];
+  const walk = (id: string | null, depth: number) => {
+    for (const m of members) if (boss.get(m.s.id) === id && !out.some((x) => x.m === m)) { out.push({ m, depth }); walk(m.s.id, depth + 1); }
+  };
+  walk(null, 0);
+  return out;
+}
+
 /** one line describing what a member is doing right now */
 function activity(s: SessionMeta, task: string | undefined, events: TimelineEvent[] = [], live: Record<string, LiveEvent> = {}): { tone: 'warn' | 'live' | 'done' | 'none'; text: string } {
   if (s.pending > 0) return { tone: 'warn', text: `승인 대기 ${s.pending}건 · 열어서 확인하세요` };
@@ -58,11 +88,9 @@ function activity(s: SessionMeta, task: string | undefined, events: TimelineEven
   return { tone: 'none', text: task ? '' : '아직 맡은 작업이 없습니다' };
 }
 
-
-type Member = { s: SessionMeta; ref: TeamMemberRef };
 type ModalState =
   | { mode: 'lead' }
-  | { mode: 'add' }
+  | { mode: 'add'; parentId?: string }
   | { mode: 'edit'; m: Member }
   | { mode: 'goal' };
 
@@ -74,6 +102,25 @@ export function TeamPage({ id, onBack }: { id: string; onBack: () => void }) {
   const [editingName, setEditingName] = useState(false);
   const [menu, setMenu] = useState(false);
   const menuRef = useDismiss(menu, () => setMenu(false));
+  // the conversation open in the right pane
+  const [open, setOpen] = useState<string | null>(null);
+  const [paneW, setPaneW] = useState(() => Number(localStorage.getItem('teamPane')) || Math.round(Math.min(680, window.innerWidth * 0.42)));
+  const row = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (open && !sessions[open]) setOpen(null); }, [open, sessions]);
+  const resize = (e: RPointerEvent) => {
+    const el = row.current;
+    if (!el) return;
+    e.preventDefault();
+    const r = el.getBoundingClientRect();
+    const move = (ev: PointerEvent) => setPaneW(Math.round(Math.max(360, Math.min(r.width - 320, r.right - ev.clientX))));
+    const up = () => {
+      window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up);
+      document.body.style.cursor = '';
+      setPaneW((w) => { localStorage.setItem('teamPane', String(w)); return w; });
+    };
+    document.body.style.cursor = 'col-resize';
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+  };
 
   if (!team) return <div className="grid h-full place-items-center text-faint">팀을 찾을 수 없습니다</div>;
   const lead = team.leadId ? sessions[team.leadId] : undefined;
@@ -119,11 +166,13 @@ export function TeamPage({ id, onBack }: { id: string; onBack: () => void }) {
         </div>
       </header>
 
+      <div ref={row} className="flex min-h-0 flex-1">
+        <div className={clsx('flex min-w-0 flex-1 flex-col', open && 'max-lg:hidden')}>
       <div className="min-h-0 flex-1">
-        <TeamCanvas team={team} lead={lead} members={members} setModal={setModal} />
+        <TeamCanvas team={team} lead={lead} members={members} setModal={setModal} open={open} onOpen={(sid) => setOpen((o) => (o === sid ? null : sid))} />
       </div>
 
-      {lead && (
+      {lead && open !== lead.id && (
         <div className="pb-safe border-t border-line bg-bg">
           <div className="mx-auto max-w-[860px] truncate px-5 pt-2.5 text-[12px] text-faint">
             <span className="mr-1 inline-block align-[-1px]"><AgentMark agent={lead.agent} size={12} /></span>
@@ -133,38 +182,83 @@ export function TeamPage({ id, onBack }: { id: string; onBack: () => void }) {
           <Composer session={lead} info={leadInfo} />
         </div>
       )}
+        </div>
+        {open && sessions[open] && (
+          <div className="relative h-full min-w-0 shrink-0 border-l border-line max-lg:w-full lg:w-[var(--pane)]" style={{ ['--pane' as any]: `${paneW}px` }}>
+            <div onPointerDown={resize} title="끌어서 너비 조절"
+              className="absolute -left-1 top-0 z-30 h-full w-2 cursor-col-resize hover:bg-line-strong/60 max-lg:hidden" />
+            <SessionView key={open} id={open} embedded onBack={() => setOpen(null)} />
+          </div>
+        )}
+      </div>
       {modal && <TeamModal team={team} lead={lead} state={modal} onClose={() => setModal(null)} />}
     </div>
   );
 }
 
-function TeamCanvas({ team, lead, members, setModal }: {
-  team: Team; lead?: SessionMeta; members: Member[]; setModal: (m: ModalState) => void;
+function TeamCanvas({ team, lead, members, setModal, open, onOpen }: {
+  team: Team; lead?: SessionMeta; members: Member[]; setModal: (m: ModalState) => void; open: string | null; onOpen: (id: string) => void;
 }) {
   const data = useStore((s) => s.data);
   const LEAD = lead?.id ?? '__lead';
   const ids = useMemo(() => [...(lead ? [lead.id] : []), ...members.map((m) => m.s.id)], [lead, members]);
   useEffect(() => watchSessions(ids), [ids.join(',')]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const boss = useMemo(() => managers(team, members), [team, members]);
+  const mgr = (id: string) => boss.get(id) ?? LEAD;
+  const kids = (id: string) => members.filter((m) => mgr(m.s.id) === id);
+  const byId = new Map<string, SessionMeta>([...(lead ? [[lead.id, lead] as const] : []), ...members.map((m) => [m.s.id, m.s] as const)]);
+
   const [layout, setLayout] = useState<Record<string, Pt>>(() => loadLayout(team.id));
-  const pos = (id: string, i: number): Pt => (id === LEAD ? layout.__lead ?? { x: 0, y: 0 } : layout[id] ?? defaultPos(i, members.length));
+  // where a node sits until it is dragged: the lead's sub-agents in a ring, deeper ones fanned out
+  // further along the line from their manager
+  const defaults = useMemo(() => {
+    const out: Record<string, Pt> = {};
+    const at = (id: string): Pt => (id === LEAD ? layout.__lead ?? { x: 0, y: 0 } : layout[id] ?? out[id] ?? { x: 0, y: 0 });
+    const top = kids(LEAD);
+    top.forEach((m, i) => { out[m.s.id] = defaultPos(i, top.length); });
+    const walk = (id: string, from: Pt, depth: number) => {
+      const me = at(id);
+      const cs = kids(id);
+      if (id !== LEAD) {
+        const a = Math.atan2(me.y - from.y, me.x - from.x);
+        cs.forEach((c, j) => {
+          const t = a + (j - (cs.length - 1) / 2) * 0.75;
+          out[c.s.id] = { x: Math.round(me.x + Math.cos(t) * 400), y: Math.round(me.y + Math.sin(t) * 300) };
+        });
+      }
+      if (depth < 20) for (const c of cs) walk(c.s.id, me, depth + 1);
+    };
+    walk(LEAD, { x: 0, y: 0 }, 0);
+    return out;
+  }, [layout, members, boss, LEAD]); // eslint-disable-line react-hooks/exhaustive-deps
+  const pos = (id: string): Pt => (id === LEAD ? layout.__lead ?? { x: 0, y: 0 } : layout[id] ?? defaults[id] ?? { x: 0, y: 0 });
   const saveLayout = (next: Record<string, Pt>) => { setLayout(next); localStorage.setItem(`team:${team.id}`, JSON.stringify(next)); };
 
   const box = useRef<HTMLDivElement>(null);
+  // measured on the wrapper, which stays mounted when the view switches between graph and list
+  const wrap = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
   const fitted = useRef(false);
   useLayoutEffect(() => {
-    const el = box.current;
+    const el = wrap.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setSize({ w: el.clientWidth, h: el.clientHeight }));
+    let lastW = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      // keep what was in the middle in the middle when the right pane opens or closes
+      const dw = el.clientWidth - lastW;
+      lastW = el.clientWidth;
+      if (dw && fitted.current) setView((v) => ({ ...v, x: v.x + dw / 2 }));
+      setSize({ w: el.clientWidth, h: el.clientHeight });
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
   const fit = () => {
     if (!size.w) return;
-    const pts = [pos(LEAD, -1), ...members.map((m, i) => pos(m.s.id, i))];
+    const pts = [pos(LEAD), ...members.map((m) => pos(m.s.id))];
     const minX = Math.min(...pts.map((p) => p.x)) - LEAD_W / 2 - 30, maxX = Math.max(...pts.map((p) => p.x)) + LEAD_W / 2 + 30;
     const minY = Math.min(...pts.map((p) => p.y)) - 140, maxY = Math.max(...pts.map((p) => p.y)) + 140;
     const top = 60; // room for the toolbar
@@ -176,9 +270,12 @@ function TeamCanvas({ team, lead, members, setModal }: {
 
   // ---- pan / drag ----
   const drag = useRef<{ kind: 'pan' | 'node'; id?: string; sx: number; sy: number; ox: number; oy: number; moved: boolean } | null>(null);
+  // a drag that just ended must not count as a click that opens the node
+  const dragged = useRef(false);
+  const openNode = (id: string) => { if (!dragged.current) onOpen(id); };
   const onDown = (e: RPointerEvent, id?: string) => {
     if (e.button !== 0 || (e.target as HTMLElement).closest('button,textarea,input,a')) return;
-    const p = id ? pos(id, members.findIndex((m) => m.s.id === id)) : { x: view.x, y: view.y };
+    const p = id ? pos(id) : { x: view.x, y: view.y };
     drag.current = { kind: id ? 'node' : 'pan', id, sx: e.clientX, sy: e.clientY, ox: p.x, oy: p.y, moved: false };
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
     e.stopPropagation();
@@ -195,6 +292,7 @@ function TeamCanvas({ team, lead, members, setModal }: {
   const onUp = () => {
     const d = drag.current;
     drag.current = null;
+    if (d?.moved) { dragged.current = true; setTimeout(() => { dragged.current = false; }, 0); }
     if (d?.kind === 'node' && d.moved) saveLayout(layout);
   };
   const zoom = (f: number, cx = size.w / 2, cy = size.h / 2) => setView((v) => {
@@ -230,8 +328,8 @@ function TeamCanvas({ team, lead, members, setModal }: {
     return () => clearInterval(t);
   }, []);
 
-  const compact = size.w > 0 && size.w < 640;
-  const leadPos = pos(LEAD, -1);
+  const compact = size.w > 0 && size.w < 460;
+  const leadPos = pos(LEAD);
 
   const toolbar = (
     <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
@@ -241,22 +339,36 @@ function TeamCanvas({ team, lead, members, setModal }: {
   );
 
   const leadNode = (drag?: (e: RPointerEvent) => void) => lead
-    ? <Node s={lead} team={team} lead task={team.goal} data={data[lead.id]} onDragStart={drag} onEdit={() => setModal({ mode: 'goal' })} />
+    ? <Node s={lead} team={team} lead task={team.goal} data={data[lead.id]} onDragStart={drag} onEdit={() => setModal({ mode: 'goal' })}
+      selected={open === lead.id} onOpen={() => openNode(lead.id)} onAddSub={() => setModal({ mode: 'add' })} subs={kids(lead.id).length} />
     : <LeadSlot onPick={() => setModal({ mode: 'lead' })} onDragStart={drag} />;
 
+  const memberNode = (m: Member, drag?: (e: RPointerEvent) => void) => {
+    const up = mgr(m.s.id);
+    return (
+      <Node s={m.s} team={team} role={m.ref.role} task={m.ref.task} data={data[m.s.id]} onDragStart={drag}
+        onEdit={() => setModal({ mode: 'edit', m })} selected={open === m.s.id} onOpen={() => openNode(m.s.id)}
+        onAddSub={() => setModal({ mode: 'add', parentId: m.s.id })} subs={kids(m.s.id).length}
+        manager={byId.get(up)} />
+    );
+  };
+
   return (
-    <div className="relative h-full min-h-0">
+    <div ref={wrap} className="relative h-full min-h-0">
       {compact ? (
         <div ref={box} className="h-full overflow-y-auto px-4 py-4">
           <div className="mb-3">{toolbar}</div>
           {leadNode()}
           <div className="ml-6 border-l-2 border-dashed border-line-strong pl-4 pt-3">
-            {members.map((m) => (
-              <div key={m.s.id} className="relative mb-3">
-                <span className={clsx('absolute -left-[18px] top-6 h-0.5 w-4', m.s.state === 'running' ? 'bg-ok' : 'bg-line-strong')} />
-                <Node s={m.s} team={team} role={m.ref.role} task={m.ref.task} data={data[m.s.id]} onEdit={() => setModal({ mode: 'edit', m })} />
-              </div>
-            ))}
+            {(function tree(id: string): React.ReactNode {
+              return kids(id).map((m) => (
+                <div key={m.s.id} className="relative mb-3">
+                  <span className={clsx('absolute -left-[18px] top-6 h-0.5 w-4', m.s.state === 'running' ? 'bg-ok' : 'bg-line-strong')} />
+                  {memberNode(m)}
+                  {kids(m.s.id).length > 0 && <div className="ml-6 mt-3 border-l-2 border-dashed border-line-strong pl-4">{tree(m.s.id)}</div>}
+                </div>
+              ));
+            })(LEAD)}
             {!members.length && <EmptyTeam hasLead={!!lead} />}
           </div>
         </div>
@@ -278,30 +390,30 @@ function TeamCanvas({ team, lead, members, setModal }: {
           )}
           <div className="absolute left-0 top-0 origin-top-left" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` }}>
             <svg className="absolute left-0 top-0 overflow-visible" width="1" height="1">
-              {members.map(({ s: m }, i) => {
-                const p = pos(m.id, i);
-                const c = ctrl(leadPos, p);
+              {members.map(({ s: m }) => {
+                const p = pos(m.id);
+                const from = pos(mgr(m.id));
+                const c = ctrl(from, p);
                 const busy = m.state === 'running' || m.state === 'starting';
                 const warn = m.pending > 0 || m.state === 'waiting';
                 const color = !lead ? 'var(--border-strong)' : warn ? 'var(--warn)' : m.state === 'error' ? 'var(--err)' : busy ? `var(--${m.agent})` : 'var(--border-strong)';
                 return (
                   <g key={m.id}>
-                    {busy && lead && <path d={qpath(leadPos, c, p)} fill="none" stroke={color} strokeOpacity=".18" strokeWidth="10" strokeLinecap="round" />}
-                    <path d={qpath(leadPos, c, p)} fill="none" stroke={color} strokeWidth={busy || warn ? 2.2 : 1.6}
+                    {busy && lead && <path d={qpath(from, c, p)} fill="none" stroke={color} strokeOpacity=".18" strokeWidth="10" strokeLinecap="round" />}
+                    <path d={qpath(from, c, p)} fill="none" stroke={color} strokeWidth={busy || warn ? 2.2 : 1.6}
                       strokeDasharray={lead ? undefined : '5 6'}
                       className={clsx(lead && busy && 'edge-flow', lead && warn && 'edge-wait')} strokeLinecap="round" />
                   </g>
                 );
               })}
               {lead && pulses.map((pl) => {
-                const leadToMember = pl.from === lead.id;
-                const mid = leadToMember ? pl.to : pl.from;
-                const i = members.findIndex((m) => m.s.id === mid);
-                if (i < 0) return null;
-                const p = pos(mid, i);
-                const c = ctrl(leadPos, p);
-                const d = leadToMember ? qpath(leadPos, c, p) : qpath(p, c, leadPos);
-                const color = `var(--${(leadToMember ? lead : members[i].s).agent})`;
+                const sender = byId.get(pl.from);
+                if (!sender || !byId.has(pl.to)) return null;
+                const a = pos(pl.from), b = pos(pl.to);
+                // follow the drawn edge when there is one between the two
+                const c = mgr(pl.from) === pl.to ? ctrl(b, a) : ctrl(a, b);
+                const d = qpath(a, c, b);
+                const color = `var(--${sender.agent})`;
                 return (
                   <g key={pl.key} className="pulse-travel">
                     <circle r="9" fill={color} opacity=".25"><animateMotion dur="1.2s" fill="freeze" path={d} /></circle>
@@ -310,10 +422,11 @@ function TeamCanvas({ team, lead, members, setModal }: {
                 );
               })}
             </svg>
-            {members.map((m, i) => {
-              const p = pos(m.s.id, i);
-              const c = ctrl(leadPos, p);
-              const mid = { x: 0.25 * leadPos.x + 0.5 * c.x + 0.25 * p.x, y: 0.25 * leadPos.y + 0.5 * c.y + 0.25 * p.y };
+            {members.map((m) => {
+              const p = pos(m.s.id);
+              const from = pos(mgr(m.s.id));
+              const c = ctrl(from, p);
+              const mid = { x: 0.25 * from.x + 0.5 * c.x + 0.25 * p.x, y: 0.25 * from.y + 0.5 * c.y + 0.25 * p.y };
               return m.ref.role ? (
                 <div key={'l' + m.s.id} className="absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border border-line bg-bg px-2.5 py-0.5 text-[11.5px] font-medium text-muted shadow-soft"
                   style={{ left: mid.x, top: mid.y }}>{m.ref.role}</div>
@@ -322,12 +435,11 @@ function TeamCanvas({ team, lead, members, setModal }: {
             <div className="absolute -translate-x-1/2 -translate-y-1/2" style={{ left: leadPos.x, top: leadPos.y, width: LEAD_W }}>
               {leadNode((e) => onDown(e, LEAD))}
             </div>
-            {members.map((m, i) => {
-              const p = pos(m.s.id, i);
+            {members.map((m) => {
+              const p = pos(m.s.id);
               return (
                 <div key={m.s.id} className="absolute -translate-x-1/2 -translate-y-1/2" style={{ left: p.x, top: p.y, width: NODE_W }}>
-                  <Node s={m.s} team={team} role={m.ref.role} task={m.ref.task} data={data[m.s.id]} onDragStart={(e) => onDown(e, m.s.id)}
-                    onEdit={() => setModal({ mode: 'edit', m })} />
+                  {memberNode(m, (e) => onDown(e, m.s.id))}
                 </div>
               );
             })}
@@ -364,10 +476,15 @@ function IconBtn({ children, ...p }: React.ButtonHTMLAttributes<HTMLButtonElemen
   return <button {...p} className="grid size-7 place-items-center rounded-[7px] text-muted hover:bg-tint hover:text-fg">{children}</button>;
 }
 
-function Node({ s, team, lead, role, task, data, onDragStart, onEdit }: {
+function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, onOpen, onAddSub, subs = 0, manager }: {
   s: SessionMeta; team: Team; lead?: boolean; role?: string; task?: string;
   data?: { events: TimelineEvent[]; live: Record<string, LiveEvent>; loaded: boolean };
   onDragStart?: (e: RPointerEvent) => void; onEdit: () => void;
+  selected?: boolean; onOpen: () => void; onAddSub: () => void;
+  /** how many members work directly under this one */
+  subs?: number;
+  /** the agent this one works under */
+  manager?: SessionMeta;
 }) {
   const [composing, setComposing] = useState(false);
   const [text, setText] = useState('');
@@ -386,9 +503,11 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit }: {
 
   return (
     <div onPointerDown={(e) => e.stopPropagation()}
-      className={clsx('rise rounded-card border bg-surface shadow-card transition-shadow',
+      onClick={(e) => { if (!composing && !(e.target as HTMLElement).closest('button,textarea,input,a,[data-menu]')) onOpen(); }}
+      title={selected ? undefined : '눌러서 오른쪽에 대화 열기'}
+      className={clsx('rise cursor-pointer rounded-card border bg-surface shadow-card transition-shadow',
         warn ? 'border-warn/60' : busy ? (s.agent === 'claude' ? 'border-claude/50' : 'border-codex/50') : 'border-line',
-        busy && 'node-glow')}
+        busy && 'node-glow', selected && 'ring-2 ring-ink/70')}
       style={busy ? { ['--glow' as any]: `var(--${s.agent})` } : undefined}>
       <div onPointerDown={onDragStart} className={clsx('flex items-center gap-2 px-3.5 pt-3', onDragStart && 'cursor-grab active:cursor-grabbing')}>
         <span className={clsx('grid size-7 shrink-0 place-items-center rounded-[9px]', s.agent === 'claude' ? 'bg-claude-soft' : 'bg-codex-soft')}>
@@ -396,7 +515,7 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit }: {
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
-            <button onClick={() => goSession(s.id)} className={clsx('truncate text-left font-semibold hover:underline', lead ? 'text-[15px]' : 'text-[14px]')}>{s.title}</button>
+            <button onClick={onOpen} className={clsx('truncate text-left font-semibold hover:underline', lead ? 'text-[15px]' : 'text-[14px]')}>{s.title}</button>
             {lead && <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-ink px-1.5 py-px text-[10.5px] font-semibold text-ink-fg"><Crown size={10} />메인</span>}
           </div>
           <div className="flex items-center gap-1.5 text-[11.5px] text-faint">
@@ -405,22 +524,25 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit }: {
             <span>·</span><span className="truncate">{agentLabel(s.agent)}{s.model ? ` · ${s.model}` : ''}</span>
           </div>
         </div>
-        <div ref={menuRef} className="relative">
+        <div ref={menuRef} data-menu className="relative">
           <button onClick={() => setMenu((m) => !m)} className="grid size-7 place-items-center rounded-[7px] text-faint hover:bg-tint hover:text-fg"><MoreHorizontal size={16} /></button>
           {menu && (
-            <div className="rise absolute right-0 top-full z-50 mt-1 w-[220px] rounded-card border border-line bg-surface p-1 shadow-card">
-              <Item icon={<ExternalLink size={14} />} onClick={() => goSession(s.id)}>대화 열기</Item>
-              <Item icon={<Pencil size={14} />} onClick={() => { setMenu(false); onEdit(); }}>{lead ? '팀 목표 수정' : '역할 · 세부 작업 수정'}</Item>
+            <div className="rise absolute right-0 top-full z-50 mt-1 w-[230px] rounded-card border border-line bg-surface p-1 shadow-card">
+              <Item icon={<ExternalLink size={14} />} onClick={() => { setMenu(false); onOpen(); }}>오른쪽에 대화 열기</Item>
+              <Item icon={<Maximize size={14} />} onClick={() => goSession(s.id)}>전체 화면으로 열기</Item>
+              <Item icon={<UserPlus size={14} />} onClick={() => { setMenu(false); onAddSub(); }}>이 에이전트 아래에 서브에이전트 추가</Item>
+              <Item icon={<Pencil size={14} />} onClick={() => { setMenu(false); onEdit(); }}>{lead ? '팀 목표 수정' : '역할 · 세부 작업 · 위치 수정'}</Item>
               {!lead && (
                 <Item icon={<Crown size={14} />} onClick={() => { setMenu(false); actions.updateTeam(team.id, { leadId: s.id }).catch(fail); }}>메인 에이전트로 지정</Item>
               )}
-              {!lead && team.leadId && (
-                <Item icon={<CornerDownLeft size={14} />} onClick={() => { setMenu(false); actions.forward(s.id, team.leadId!).then(() => toast('메인 에이전트에게 결과를 전달했습니다')).catch(fail); }}>
-                  최근 결과를 메인에게 전달
+              {!lead && manager && (
+                <Item icon={<CornerDownLeft size={14} />} onClick={() => { setMenu(false); actions.forward(s.id, manager.id).then(() => toast(`${manager.title}에게 결과를 전달했습니다`)).catch(fail); }}>
+                  최근 결과를 {manager.id === team.leadId ? '메인' : '상위 에이전트'}에게 전달
                 </Item>
               )}
               <Item icon={<Unlink size={14} />} danger onClick={() => {
                 setMenu(false);
+                if (!lead && subs > 0 && !confirm(`${s.title}를 팀에서 뺄까요? 아래에 있던 ${subs}명은 한 단계 위로 옮겨집니다.`)) return;
                 (lead ? actions.updateTeam(team.id, { leadId: null }) : actions.removeMember(team.id, s.id)).catch(fail);
               }}>{lead ? '메인 에이전트에서 내리기' : '팀에서 빼기'}</Item>
             </div>
@@ -430,7 +552,7 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit }: {
 
       {(role || task) && (
         <div className="px-3.5 pt-2.5">
-          {role && !lead && <div className="text-[12px] font-semibold text-muted">{role}</div>}
+          {role && !lead && <div className="text-[12px] font-semibold text-muted">{role}{manager && manager.id !== team.leadId && <span className="font-normal text-faint"> · {manager.title} 아래</span>}</div>}
           {task && <div className="line-clamp-2 whitespace-pre-line text-[12.5px] leading-snug text-muted" title={task}>{task}</div>}
         </div>
       )}
@@ -460,7 +582,9 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit }: {
       ) : (
         <div className="flex items-center gap-1 px-2.5 pb-2.5 pt-2">
           <Button size="sm" variant="ghost" onClick={() => setComposing(true)}><Send size={13} />지시</Button>
-          <Button size="sm" variant="ghost" onClick={() => goSession(s.id)}><ExternalLink size={13} />열기</Button>
+          <Button size="sm" variant="ghost" onClick={onOpen}><ExternalLink size={13} />{selected ? '닫기' : '열기'}</Button>
+          <button onClick={onAddSub} title="이 에이전트 아래에 서브에이전트 추가"
+            className="grid size-7 place-items-center rounded-[7px] text-faint hover:bg-tint hover:text-fg"><UserPlus size={14} /></button>
           {(busy || warn) && <Button size="sm" variant="ghost" onClick={() => actions.interrupt(s.id)} className="ml-auto text-err"><Square size={11} fill="currentColor" />중단</Button>}
         </div>
       )}
@@ -508,6 +632,9 @@ function SessionPicker({ list, pick, setPick }: { list: SessionMeta[]; pick: str
 
 function TeamModal({ team, lead, state, onClose }: { team: Team; lead?: SessionMeta; state: ModalState; onClose: () => void }) {
   const agents = useStore((s) => s.agents);
+  const sessions = useStore((s) => s.sessions);
+  const members: Member[] = team.members.map((ref) => ({ s: sessions[ref.sessionId], ref })).filter((m) => m.s && !m.s.archived);
+  const order = treeOrder(members, managers(team, members));
   const defaultCwd = useStore((s) => s.defaultCwd);
   const candidates = useCandidates(team);
   const editing = state.mode === 'edit' ? state.m : null;
@@ -522,6 +649,18 @@ function TeamModal({ team, lead, state, onClose }: { team: Team; lead?: SessionM
   const [cwd, setCwd] = useState(lead?.cwd ?? defaultCwd);
   const [start, setStart] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [parent, setParent] = useState<string>(
+    state.mode === 'add' ? state.parentId ?? '' : editing ? managers(team, members).get(editing.s.id) ?? '' : '');
+  // a member cannot move under itself or under someone already below it
+  const below = new Set<string>();
+  if (editing) {
+    below.add(editing.s.id);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const m of members) if (m.ref.parentId && below.has(m.ref.parentId) && !below.has(m.s.id)) { below.add(m.s.id); grew = true; }
+    }
+  }
+  const parentS = parent ? sessions[parent] : lead;
   const base = (lead?.title ?? team.name).split(/[-_ ]/)[0] || team.name;
 
   async function submit() {
@@ -533,13 +672,13 @@ function TeamModal({ team, lead, state, onClose }: { team: Team; lead?: SessionM
       } else if (state.mode === 'goal') {
         await actions.updateTeam(team.id, { name: teamName, goal });
       } else if (state.mode === 'edit') {
-        await actions.setMember(team.id, editing!.s.id, { role, task });
+        await actions.setMember(team.id, editing!.s.id, { role, task, parentId: parent || null });
       } else if (tab === 'open') {
         if (!pick) return;
-        await actions.setMember(team.id, pick, { role, task, start: start && !!task.trim() });
+        await actions.setMember(team.id, pick, { role, task, parentId: parent || null, start: start && !!task.trim() });
       } else {
         await api<SessionMeta>('/api/sessions', {
-          json: { agent, cwd, title: name.trim() || `${base}-${role.trim() || 'sub'}`, teamId: team.id, role, task, start: start && !!task.trim() },
+          json: { agent, cwd, title: name.trim() || `${base}-${role.trim() || 'sub'}`, teamId: team.id, parentId: parent || undefined, role, task, start: start && !!task.trim() },
         });
       }
       onClose();
@@ -548,7 +687,8 @@ function TeamModal({ team, lead, state, onClose }: { team: Team; lead?: SessionM
 
   const title = state.mode === 'lead' ? (lead ? '메인 에이전트 바꾸기' : '메인 에이전트 지정')
     : state.mode === 'goal' ? '팀 이름과 목표'
-    : state.mode === 'edit' ? `${editing!.s.title} · 역할과 세부 작업` : '서브에이전트 추가';
+    : state.mode === 'edit' ? `${editing!.s.title} · 역할과 세부 작업`
+    : parent && sessions[parent] ? `${sessions[parent].title} 아래에 서브에이전트 추가` : '서브에이전트 추가';
   const can = state.mode === 'lead' || (state.mode === 'add' && tab === 'open') ? !!pick : true;
 
   return (
@@ -603,6 +743,17 @@ function TeamModal({ team, lead, state, onClose }: { team: Team; lead?: SessionM
 
         {(state.mode === 'add' || state.mode === 'edit') && (
           <>
+            <Field label="누구 아래에서 일할지" hint="이 에이전트에게서 일을 받고, 끝나면 결과를 보고합니다">
+              <select value={parent} onChange={(e) => setParent(e.target.value)} className={inputCls}>
+                <option value="">{lead ? `메인 에이전트 · ${lead.title}` : '메인 에이전트'}</option>
+                {order.filter(({ m }) => !below.has(m.s.id)).map(({ m, depth }) => (
+                  <option key={m.s.id} value={m.s.id}>{'\u00a0\u00a0'.repeat(depth + 1)}└ {m.s.title}{m.ref.role ? ` · ${m.ref.role}` : ''}</option>
+                ))}
+              </select>
+              {parentS?.agent === 'codex' && (
+                <div className="mt-1.5 text-[12px] leading-relaxed text-faint">Codex는 팀 도구가 없어 아래 에이전트에게 스스로 일을 나눠 주지 못합니다. 이 경우 각 카드의 "지시"로 직접 맡겨 주세요.</div>
+              )}
+            </Field>
             <Field label="역할" hint="연결선 위에 표시됩니다">
               <input value={role} onChange={(e) => setRole(e.target.value)} placeholder="예: 실험·수치 담당" className={inputCls} />
             </Field>
@@ -616,7 +767,7 @@ function TeamModal({ team, lead, state, onClose }: { team: Team; lead?: SessionM
         {state.mode === 'add' && (
           <label className="flex items-start gap-2 text-[13px] text-muted">
             <input type="checkbox" checked={start} onChange={(e) => setStart(e.target.checked)} className="mt-0.5 size-4 accent-[var(--ink)]" />
-            <span>세부 작업을 첫 지시로 바로 보내기<br /><span className="text-[12px] text-faint">끄면 역할·작업만 알려 두고, 일은 메인 에이전트가 맡길 때 시작합니다</span></span>
+            <span>세부 작업을 첫 지시로 바로 보내기<br /><span className="text-[12px] text-faint">끄면 역할·작업만 알려 두고, 일은 상위 에이전트가 맡길 때 시작합니다</span></span>
           </label>
         )}
         <div className="flex justify-end gap-2 pt-1">

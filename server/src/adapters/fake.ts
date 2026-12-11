@@ -35,7 +35,7 @@ class FakeRuntime implements AgentRuntime {
     this.busy = true; this.stop = false;
     const me = this.sink.team.self();
     if (me && (!me.isLead || /^\[.*(보고|결과)/.test(text) || /위임|팀/.test(text))) {
-      await this.teamTurn(text, me.isLead);
+      await this.teamTurn(text, me.isLead || me.hasReports);
       this.busy = false;
       this.sink.setState('idle');
       const next = this.queue.shift();
@@ -123,12 +123,13 @@ class FakeRuntime implements AgentRuntime {
     const t0 = Date.now();
     this.sink.emit({ kind: 'turn_start' });
     this.sink.setState('running');
-    if (isLead && /^\[/.test(text)) {
+    if (isLead && /^\[[^\]]+ (보고|결과)/.test(text)) {
       const who = text.match(/^\[(.+?) (보고|결과)/)?.[1] ?? '팀원';
       await sleep(600);
       await this.stream(randomUUID(), `${who}의 결과를 확인했습니다. 논문 초안에 반영하겠습니다.`);
     } else if (isLead) {
-      const members = this.sink.team.members().filter((m) => !m.isLead);
+      const self = this.sink.team.self();
+      const members = this.sink.team.members().filter((m) => m.managerId === self?.id);
       this.tool('팀 · 상태 확인', '', members.map((m) => `${m.name}: ${m.role ?? ''}`).join('\n'));
       await this.stream(randomUUID(), `팀원 ${members.length}명에게 작업을 나눠 맡기겠습니다.`);
       for (const m of members) {

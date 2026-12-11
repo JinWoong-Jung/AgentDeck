@@ -41,6 +41,8 @@ export interface TeamMemberRef {
   role?: string;
   /** the detailed task given to this sub-agent */
   task?: string;
+  /** the sub-agent this one works under; missing means it works under the main agent */
+  parentId?: string;
 }
 
 /**
@@ -194,6 +196,8 @@ export interface CreateSessionReq {
   resumeId?: string;
   /** add to this team as a sub-agent */
   teamId?: string;
+  /** with teamId: the sub-agent to put it under (default: the main agent) */
+  parentId?: string;
   role?: string;
   task?: string;
   /** with a task: start working on it right away (default true) */

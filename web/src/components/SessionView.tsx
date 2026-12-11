@@ -1,13 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import clsx from 'clsx';
-import { ArrowLeft, ArrowDown, GitCompare, MoreHorizontal, Pencil, Archive, ArchiveRestore, Trash2, TerminalSquare, GitBranch, Network, Crown, History } from 'lucide-react';
-import { useStore, actions, toast, teamOf, goTeam } from '../store';
+import { ArrowLeft, ArrowDown, GitCompare, MoreHorizontal, Pencil, Archive, ArchiveRestore, Trash2, TerminalSquare, GitBranch, Network, Crown, History, Maximize2, X } from 'lucide-react';
+import { useStore, actions, toast, teamOf, goTeam, goSession } from '../store';
 import { Timeline } from './Timeline';
 import { Composer } from './Composer';
 import { SidePanel } from './SidePanel';
 import { AgentMark, agentLabel, basename, useDismiss, StatusDot, stateText, shortPath } from './ui';
 
-export function SessionView({ id, onBack }: { id: string; onBack: () => void }) {
+/** embedded: shown in the right pane of a team page, with a close button instead of the full-page chrome */
+export function SessionView({ id, onBack, embedded }: { id: string; onBack: () => void; embedded?: boolean }) {
   const session = useStore((s) => s.sessions[id]);
   const data = useStore((s) => s.data[id]);
   const info = useStore((s) => s.agents.find((a) => a.agent === session?.agent));
@@ -16,7 +17,7 @@ export function SessionView({ id, onBack }: { id: string; onBack: () => void }) 
   const t = teamOf(teams, id);
   const [now, setNow] = useState(Date.now());
   useEffect(() => { const x = setInterval(() => setNow(Date.now()), 5000); return () => clearInterval(x); }, []);
-  const [panel, setPanel] = useState(() => window.innerWidth >= 1280 && localStorage.getItem('panel') === '1');
+  const [panel, setPanel] = useState(() => !embedded && window.innerWidth >= 1280 && localStorage.getItem('panel') === '1');
   const [menu, setMenu] = useState(false);
   const [editing, setEditing] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
@@ -24,7 +25,7 @@ export function SessionView({ id, onBack }: { id: string; onBack: () => void }) 
   const menuRef = useDismiss(menu, () => setMenu(false));
   const turnEnds = data?.events.filter((e) => e.kind === 'turn_end').length ?? 0;
 
-  useEffect(() => { if (window.innerWidth >= 1280) localStorage.setItem('panel', panel ? '1' : '0'); }, [panel]);
+  useEffect(() => { if (!embedded && window.innerWidth >= 1280) localStorage.setItem('panel', panel ? '1' : '0'); }, [panel, embedded]);
 
   // stick to the bottom while new output arrives, unless the user scrolled up
   const stick = useRef(true);
@@ -36,7 +37,7 @@ export function SessionView({ id, onBack }: { id: string; onBack: () => void }) 
 
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && session && (session.state === 'running' || session.state === 'waiting') && !document.querySelector('[role=dialog]')) {
+      if (e.key === 'Escape' && !embedded && session && (session.state === 'running' || session.state === 'waiting') && !document.querySelector('[role=dialog]')) {
         actions.interrupt(session.id);
       }
     };
@@ -54,11 +55,11 @@ export function SessionView({ id, onBack }: { id: string; onBack: () => void }) 
 
   return (
     <div className="flex h-full min-w-0">
-      <div className={clsx('flex h-full min-w-0 flex-1 flex-col', panel && 'max-lg:hidden')}>
+      <div className={clsx('flex h-full min-w-0 flex-1 flex-col', panel && (embedded ? 'hidden' : 'max-lg:hidden'))}>
         {/* header */}
         <header className="pt-safe z-20 border-b border-line bg-bg/85 backdrop-blur-md">
           <div className="flex items-center gap-2 px-3 py-2 sm:px-5">
-            <button onClick={onBack} className="grid size-9 place-items-center rounded-[9px] text-muted hover:bg-tint md:hidden"><ArrowLeft size={19} /></button>
+            {!embedded && <button onClick={onBack} className="grid size-9 place-items-center rounded-[9px] text-muted hover:bg-tint md:hidden"><ArrowLeft size={19} /></button>}
             <AgentMark agent={session.agent} size={17} />
             <div className="min-w-0 flex-1">
               {editing ? (
@@ -82,7 +83,7 @@ export function SessionView({ id, onBack }: { id: string; onBack: () => void }) 
                 {Math.round((session.usage.contextTokens / session.usage.contextWindow) * 100)}% ctx
               </div>
             ) : null}
-            {t && (
+            {t && !embedded && (
               <button onClick={() => goTeam(t.team.id)} title={`${t.team.name} 팀 페이지 열기`}
                 className="flex h-8 max-w-[180px] items-center gap-1.5 rounded-[9px] border border-line bg-surface px-2 text-[12.5px] font-medium text-muted hover:bg-tint hover:text-fg">
                 {t.lead ? <Crown size={13} className="shrink-0" /> : <Network size={13} className="shrink-0" />}
@@ -126,6 +127,12 @@ export function SessionView({ id, onBack }: { id: string; onBack: () => void }) 
                 </div>
               )}
             </div>
+            {embedded && (
+              <>
+                <button onClick={() => goSession(id)} title="전체 화면으로 열기" className="grid size-9 place-items-center rounded-[9px] text-muted hover:bg-tint"><Maximize2 size={16} /></button>
+                <button onClick={onBack} title="닫기" className="grid size-9 place-items-center rounded-[9px] text-muted hover:bg-tint"><X size={18} /></button>
+              </>
+            )}
           </div>
         </header>
 
@@ -165,7 +172,7 @@ export function SessionView({ id, onBack }: { id: string; onBack: () => void }) 
         </div>
       </div>
       {panel && (
-        <div className="h-full w-full border-l border-line lg:w-[min(46%,720px)] lg:shrink-0">
+        <div className={clsx('h-full w-full', !embedded && 'border-l border-line lg:w-[min(46%,720px)] lg:shrink-0')}>
           <SidePanel session={session} onClose={() => setPanel(false)} refreshKey={turnEnds} />
         </div>
       )}

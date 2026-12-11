@@ -42,9 +42,9 @@ export class SessionManager {
   private runtimes = new Map<string, AgentRuntime>();
   /** sessionId -> callbacks waiting for its turn to end */
   private turnWaiters = new Map<string, Array<() => void>>();
-  /** sub-agent id -> lead id that should get a report when the sub-agent's turn ends */
+  /** sub-agent id -> the agent that handed it work and should get a report when its turn ends */
   private reportTo = new Map<string, string>();
-  /** lead id -> timestamps of automatic reports (loop guard) */
+  /** receiving agent id -> timestamps of automatic reports (loop guard) */
   private reportLog = new Map<string, number[]>();
   /** sessionId -> key -> accumulated live delta (not yet finalized) */
   private live = new Map<string, Map<string, EventBody>>();
@@ -224,14 +224,38 @@ export class SessionManager {
     return t.leadId;
   }
 
+  /**
+   * The agent a member works under: the sub-agent named by its parentId, or the main agent.
+   * A parent that left the team or was archived hands its place to its own manager.
+   */
+  private managerOf(id: string): string | null {
+    const lead = this.leadIdOf(id);
+    if (!lead || lead === id) return null;
+    const t = this.teamFor(id)!;
+    let cur = id;
+    for (let depth = 0; depth < 20; depth++) {
+      const p = t.members.find((m) => m.sessionId === cur)?.parentId;
+      if (!p || p === lead || p === id) return lead;
+      const parent = this.store.get(p);
+      if (parent && !parent.archived && t.members.some((m) => m.sessionId === p)) return p;
+      cur = p;
+    }
+    return lead;
+  }
+
+  /** the members working directly under this one */
+  private reportsOf(id: string): SessionMeta[] {
+    return this.teamOf(id).filter((m) => m.id !== id && this.managerOf(m.id) === id);
+  }
+
   private teamOf(id: string): SessionMeta[] {
     const lead = this.leadIdOf(id);
     if (!lead) return [];
     return [this.store.get(lead)!, ...this.children(lead)];
   }
 
-  private findMember(fromId: string, target: string): SessionMeta {
-    const team = this.teamOf(fromId).filter((m) => m.id !== fromId);
+  private findMember(fromId: string, target: string, among = this.teamOf(fromId)): SessionMeta {
+    const team = among.filter((m) => m.id !== fromId);
     const t = target.trim().toLowerCase();
     const hit = team.find((m) => m.id === target) ?? team.find((m) => m.title.toLowerCase() === t)
       ?? team.find((m) => m.title.toLowerCase().includes(t) || (this.ref(m.id)?.role ?? '').toLowerCase().includes(t));
@@ -272,22 +296,36 @@ export class SessionManager {
         const t = this.teamFor(id);
         if (!me || !lead || !t) return null;
         const r = this.ref(id);
+        const manager = this.managerOf(id);
         return {
-          name: me.title, isLead: lead === id, role: r?.role, task: lead === id ? t.goal : r?.task,
+          id, name: me.title, isLead: lead === id, role: r?.role, task: lead === id ? t.goal : r?.task,
           leadName: this.store.get(lead)?.title, teamName: t.name, goal: t.goal,
+          managerName: manager ? this.store.get(manager)?.title : undefined, managerIsLead: manager === lead,
+          hasReports: this.reportsOf(id).length > 0,
         };
       },
       members: () => {
         const lead = this.leadIdOf(id);
         return this.teamOf(id).map((m): TeamMember => {
           const r = this.ref(m.id);
-          return { id: m.id, name: m.title, agent: m.agent, isLead: m.id === lead, role: r?.role, task: r?.task, state: m.state, pending: m.pending };
+          return {
+            id: m.id, name: m.title, agent: m.agent, isLead: m.id === lead, role: r?.role, task: r?.task, state: m.state, pending: m.pending,
+            managerId: this.managerOf(m.id),
+          };
         });
       },
       lastReply: (target) => this.lastReply(this.findMember(id, target).id),
       delegate: async (target, message, wait) => {
         const me = self()!;
-        const to = this.findMember(id, target);
+        const mine = this.reportsOf(id);
+        let to: SessionMeta;
+        try { to = this.findMember(id, target, mine); } catch {
+          const other = this.findMember(id, target);
+          const boss = this.managerOf(other.id);
+          throw new Error(boss && boss !== id
+            ? `${other.title}는 ${this.store.get(boss)?.title ?? '다른 에이전트'} 아래에서 일합니다. 그 에이전트에게 맡기세요. 내가 바로 맡길 수 있는 팀원: ${mine.map((m) => m.title).join(', ') || '없음'}`
+            : `${other.title}에게는 일을 맡길 수 없습니다. 내가 바로 맡길 수 있는 팀원: ${mine.map((m) => m.title).join(', ') || '없음'}`);
+        }
         const ended = wait ? this.waitTurnEnd(to.id, WAIT_MS) : null;
         await this.send(to.id, message, [], { id, name: me.title });
         if (!ended) {
@@ -303,10 +341,10 @@ export class SessionManager {
       },
       report: async (message) => {
         const me = self()!;
-        const lead = this.leadIdOf(id);
-        if (!lead || lead === id) throw new Error('보고할 리더가 없습니다');
-        await this.send(lead, message, [], { id, name: me.title });
-        return '리더에게 보고했습니다.';
+        const manager = this.managerOf(id);
+        if (!manager) throw new Error('보고할 상위 에이전트가 없습니다');
+        await this.send(manager, message, [], { id, name: me.title });
+        return `${this.store.get(manager)?.title ?? '상위 에이전트'}에게 보고했습니다.`;
       },
     };
   }
@@ -381,6 +419,7 @@ export class SessionManager {
         this.assertFree(p.leadId, t.id);
         // a sub-agent promoted to lead stops being a sub-agent; the old lead steps down to the canvas edge
         t.members = t.members.filter((m) => m.sessionId !== p.leadId);
+        for (const m of t.members) if (m.parentId === p.leadId) delete m.parentId;
       }
       t.leadId = p.leadId || null;
     }
@@ -399,13 +438,27 @@ export class SessionManager {
   }
 
   /** add a sub-agent, or change its role/task when it is already one */
-  setMember(teamId: string, sessionId: string, p: { role?: string; task?: string; start?: boolean }) {
+  setMember(teamId: string, sessionId: string, p: { role?: string; task?: string; start?: boolean; parentId?: string | null }) {
     const t = this.store.team(teamId);
     if (!t) throw new Error('팀이 없습니다');
     if (t.leadId === sessionId) throw new Error('메인 에이전트는 서브에이전트가 될 수 없습니다');
     this.assertFree(sessionId, teamId);
+    let parent: string | undefined;
+    if (p.parentId !== undefined) {
+      parent = p.parentId && p.parentId !== t.leadId ? p.parentId : undefined;
+      if (parent) {
+        if (parent === sessionId) throw new Error('자기 자신 아래에 둘 수 없습니다');
+        if (!t.members.some((m) => m.sessionId === parent)) throw new Error('상위 에이전트가 이 팀에 없습니다');
+        // no loops: the new parent must not already work under this session
+        for (let cur: string | undefined = parent, n = 0; cur && n < 50; n++) {
+          if (cur === sessionId) throw new Error('자기 아래에 있는 에이전트 밑으로는 옮길 수 없습니다');
+          cur = t.members.find((m) => m.sessionId === cur)?.parentId;
+        }
+      }
+    }
     let ref = t.members.find((m) => m.sessionId === sessionId);
     if (!ref) { ref = { sessionId }; t.members.push(ref); }
+    if (p.parentId !== undefined) { if (parent) ref.parentId = parent; else delete ref.parentId; }
     if (typeof p.role === 'string') ref.role = p.role.trim().slice(0, 60) || undefined;
     if (typeof p.task === 'string') ref.task = p.task.trim().slice(0, 4000) || undefined;
     this.putTeam(t);
@@ -416,7 +469,10 @@ export class SessionManager {
   removeMember(teamId: string, sessionId: string) {
     const t = this.store.team(teamId);
     if (!t) throw new Error('팀이 없습니다');
+    const gone = t.members.find((m) => m.sessionId === sessionId);
     t.members = t.members.filter((m) => m.sessionId !== sessionId);
+    // whoever worked under it moves up one level
+    for (const m of t.members) if (m.parentId === sessionId) { if (gone?.parentId) m.parentId = gone.parentId; else delete m.parentId; }
     this.reportTo.delete(sessionId);
     this.putTeam(t, [sessionId]);
     return t;
@@ -427,11 +483,13 @@ export class SessionManager {
     const me = this.store.get(sessionId);
     const ref = t.members.find((m) => m.sessionId === sessionId);
     if (!me || !ref?.task) return;
-    const lead = t.leadId ? this.store.get(t.leadId) : undefined;
-    const text = `[AgentDeck 팀] 당신은 '${t.name}' 팀${lead ? `(메인 에이전트 '${lead.title}')` : ''}의 서브에이전트 '${me.title}'입니다.`
+    const bossId = this.managerOf(sessionId) ?? t.leadId;
+    const boss = bossId ? this.store.get(bossId) : undefined;
+    const where = !boss ? '' : bossId === t.leadId ? `(메인 에이전트 '${boss.title}')` : `(상위 에이전트 '${boss.title}' 아래)`;
+    const text = `[AgentDeck 팀] 당신은 '${t.name}' 팀${where}의 서브에이전트 '${me.title}'입니다.`
       + (ref.role ? ` 역할: ${ref.role}.` : '') + `\n\n${ref.task}`;
-    if (lead) this.reportTo.set(sessionId, lead.id);
-    this.send(sessionId, text, [], lead ? { id: lead.id, name: lead.title } : undefined).catch((e) =>
+    if (boss) this.reportTo.set(sessionId, boss.id);
+    this.send(sessionId, text, [], boss ? { id: boss.id, name: boss.title } : undefined).catch((e) =>
       this.emit(sessionId, { kind: 'info', level: 'error', text: `시작하지 못했습니다: ${e?.message ?? e}` }));
   }
 
@@ -503,6 +561,7 @@ export class SessionManager {
     if (!existsSync(req.cwd) || !statSync(req.cwd).isDirectory()) throw new Error(`폴더가 없습니다: ${req.cwd}`);
     const team = req.teamId ? this.store.team(req.teamId) : undefined;
     if (req.teamId && !team) throw new Error('팀이 없습니다');
+    if (team && req.parentId && req.parentId !== team.leadId && !team.members.some((m) => m.sessionId === req.parentId)) throw new Error('상위 에이전트가 이 팀에 없습니다');
     const info = await driver.info();
     const now = Date.now();
     const meta: SessionMeta = {
@@ -532,7 +591,7 @@ export class SessionManager {
     }
     this.resetSync(meta.id);
     // a sub-agent created with a task starts on it right away
-    if (team) this.setMember(team.id, meta.id, { role: req.role, task: req.task, start: !req.prompt && req.start !== false });
+    if (team) this.setMember(team.id, meta.id, { role: req.role, task: req.task, parentId: req.parentId ?? null, start: !req.prompt && req.start !== false });
     const prompt = req.prompt;
     if (prompt || req.images?.length) {
       // do not wait for the turn: a turn can sit on an approval for hours
@@ -586,12 +645,13 @@ export class SessionManager {
   /** tell the agent who a team message is from; the user sees the sender in the UI already */
   private withSender(id: string, text: string, from?: { id: string; name: string }): string {
     if (!from || text.startsWith('[')) return text;
-    const lead = this.leadIdOf(id);
-    if (lead && from.id === lead) {
+    const manager = this.managerOf(id);
+    if (manager && from.id === manager) {
       const role = this.ref(id)?.role;
-      return `[메인 에이전트 '${from.name}'의 지시${role ? ` · 내 역할: ${role}` : ''}]\n\n${text}`;
+      const who = manager === this.leadIdOf(id) ? '메인 에이전트' : '상위 에이전트';
+      return `[${who} '${from.name}'의 지시${role ? ` · 내 역할: ${role}` : ''}]\n\n${text}`;
     }
-    if (this.leadIdOf(from.id) === id) return `[서브에이전트 '${from.name}'의 메시지]\n\n${text}`;
+    if (this.managerOf(from.id) === id) return `[서브에이전트 '${from.name}'의 메시지]\n\n${text}`;
     return `['${from.name}'에서 온 메시지]\n\n${text}`;
   }
 

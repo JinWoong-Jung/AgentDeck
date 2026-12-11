@@ -20,14 +20,22 @@ export interface TeamMember {
   task?: string;
   state: SessionState;
   pending: number;
+  /** id of the member it works under (null for the main agent) */
+  managerId: string | null;
 }
 
 export interface TeamSelf {
+  id: string;
   name: string;
   isLead: boolean;
   role?: string;
   task?: string;
   leadName?: string;
+  /** the agent this one works under, and whether that is the main agent */
+  managerName?: string;
+  managerIsLead?: boolean;
+  /** whether sub-agents work under this one */
+  hasReports: boolean;
   teamName?: string;
   goal?: string;
 }
@@ -40,7 +48,7 @@ export interface TeamApi {
   lastReply(target: string): string;
   /** send work to a member; with wait, resolves with its reply once its turn ends */
   delegate(target: string, message: string, wait: boolean): Promise<string>;
-  /** send a message to the lead */
+  /** send a message to the agent this one works under */
   report(message: string): Promise<string>;
 }
 

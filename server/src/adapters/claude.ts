@@ -224,18 +224,30 @@ const TEAM_PREFIX = 'mcp__agentdeck__';
 function text(t: string) { return { content: [{ type: 'text' as const, text: t }] }; }
 
 function teamServer(team: TeamApi) {
-  const status = tool('team_status', '이 AgentDeck 팀의 이름·목표, 나의 위치, 팀원 목록(역할·맡은 작업·현재 상태)을 봅니다.', {}, async () => {
+  const status = tool('team_status', '이 AgentDeck 팀의 이름·목표, 나의 위치, 팀원 구성(누가 누구 아래에서 일하는지, 역할·맡은 작업·현재 상태)을 봅니다.', {}, async () => {
     const me = team.self();
+    const all = team.members();
     const head = me
-      ? `팀: ${me.teamName}${me.goal ? `\n팀 목표: ${me.goal}` : ''}\n나: ${me.name} (${me.isLead ? '메인 에이전트' : `서브에이전트, 메인: ${me.leadName ?? '-'}`})`
+      ? `팀: ${me.teamName}${me.goal ? `\n팀 목표: ${me.goal}` : ''}\n나: ${me.name} (${me.isLead ? '메인 에이전트'
+        : `서브에이전트, ${me.managerIsLead ? '메인' : '상위'}: ${me.managerName ?? me.leadName ?? '-'}`})`
       : '';
-    const lines = team.members().map((m) =>
-      `- ${m.name} (${m.agent === 'claude' ? 'Claude Code' : 'Codex'}${m.isLead ? ', 메인' : ''}) · 상태: ${m.state}${m.pending ? ` · 사용자 승인 대기 ${m.pending}건` : ''}`
-      + (m.role ? `\n  역할: ${m.role}` : '') + (m.task && !m.isLead ? `\n  작업: ${m.task.slice(0, 600)}` : ''));
-    return text([head, lines.join('\n')].filter(Boolean).join('\n\n') || '팀이 없습니다.');
+    const line = (m: typeof all[number], depth: number) => {
+      const pad = '  '.repeat(depth);
+      return `${pad}- ${m.name}${m.id === me?.id ? ' (나)' : ''} (${m.agent === 'claude' ? 'Claude Code' : 'Codex'}${m.isLead ? ', 메인' : ''}) · 상태: ${m.state}${m.pending ? ` · 사용자 승인 대기 ${m.pending}건` : ''}`
+        + (m.role ? `\n${pad}  역할: ${m.role}` : '') + (m.task && !m.isLead ? `\n${pad}  작업: ${m.task.slice(0, 600)}` : '');
+    };
+    // members as a tree: each one under the agent it works for
+    const out: string[] = [];
+    const walk = (managerId: string | null, depth: number) => {
+      for (const m of all.filter((x) => x.managerId === managerId)) { out.push(line(m, depth)); walk(m.id, depth + 1); }
+    };
+    walk(null, 0);
+    const mine = me ? all.filter((m) => m.managerId === me.id).map((m) => m.name) : [];
+    const tail = me && mine.length ? `\ndelegate로 바로 맡길 수 있는 팀원: ${mine.join(', ')}` : '';
+    return text([head, out.join('\n') + tail].filter(Boolean).join('\n\n') || '팀이 없습니다.');
   });
   const delegate = tool('delegate',
-    '서브에이전트에게 작업을 보냅니다. 서브에이전트는 별도 세션(자기 컨텍스트, 자기 폴더)에서 일합니다. '
+    '내 아래에서 일하는 서브에이전트에게 작업을 보냅니다. 서브에이전트는 별도 세션(자기 컨텍스트, 자기 폴더)에서 일합니다. '
     + 'wait=true면 그 작업이 끝날 때까지 기다렸다가 결과를 돌려받고(최대 10분), false면 바로 돌아오고 끝나면 결과가 새 메시지로 보고됩니다. '
     + '여러 서브에이전트에게 동시에 맡길 때는 wait=false로 보내세요.',
     { agent: z.string().describe('서브에이전트 이름 (team_status에 나온 이름)'), message: z.string().describe('맡길 작업. 필요한 맥락을 모두 담아 주세요.'), wait: z.boolean().optional() },
@@ -245,7 +257,7 @@ function teamServer(team: TeamApi) {
   const read = tool('read_result', '팀원의 가장 최근 작업 결과(마지막 답변)를 읽습니다.', { agent: z.string() }, async (a) => {
     try { return text(team.lastReply(a.agent) || '(아직 답변이 없습니다)'); } catch (e: any) { return { ...text(String(e?.message ?? e)), isError: true }; }
   });
-  const report = tool('report_to_lead', '리더 에이전트에게 진행 상황이나 질문을 보냅니다. (서브에이전트용)', { message: z.string() }, async (a) => {
+  const report = tool('report_to_lead', '내가 속한 상위 에이전트(메인 또는 나를 맡긴 서브에이전트)에게 진행 상황이나 질문을 보냅니다. (서브에이전트용)', { message: z.string() }, async (a) => {
     try { return text(await team.report(a.message)); } catch (e: any) { return { ...text(String(e?.message ?? e)), isError: true }; }
   });
   return createSdkMcpServer({ name: 'agentdeck', version: '0.1.0', tools: [status, delegate, read, report] });
@@ -262,9 +274,12 @@ function teamPrompt(team: TeamApi): string | undefined {
       + `"[이름 보고 · …]"로 시작하는 메시지는 서브에이전트가 보낸 결과입니다. `
       + `서브에이전트는 각자 긴 대화를 다시 읽으며 일하므로, 꼭 필요한 팀원에게만, 한 번에 묶어서 맡기세요.`;
   }
-  return `# AgentDeck 팀\n당신은 AgentDeck 팀의 서브에이전트입니다. 팀 이름·메인 에이전트·나의 역할과 맡은 작업은 team_status로 확인하세요. `
-    + `메인 에이전트가 보낸 메시지에는 출처가 표시됩니다. 작업을 마치면 결과를 분명하게 정리해 답하세요(자동으로 메인에게 전달됩니다). `
-    + `메인에게 따로 알릴 것이 있으면 report_to_lead를 쓰세요.`;
+  const base = `# AgentDeck 팀\n당신은 AgentDeck 팀의 서브에이전트입니다. 팀 이름·상위 에이전트·나의 역할과 맡은 작업은 team_status로 확인하세요. `
+    + `상위 에이전트가 보낸 메시지에는 출처가 표시됩니다. 작업을 마치면 결과를 분명하게 정리해 답하세요(자동으로 상위 에이전트에게 전달됩니다). `
+    + `상위 에이전트에게 따로 알릴 것이 있으면 report_to_lead를 쓰세요.`;
+  if (!me.hasReports) return base;
+  return base + `\n당신 아래에도 서브에이전트가 있습니다. 맡은 일 중 그들의 역할에 맞는 부분은 delegate로 나눠 맡기고, 결과를 모아 정리해 답하세요. `
+    + `"[이름 보고 · …]"로 시작하는 메시지는 아래 서브에이전트가 보낸 결과입니다. 꼭 필요한 팀원에게만, 한 번에 묶어서 맡기세요.`;
 }
 
 // commands that only make sense in the terminal UI, or that AgentDeck does itself
