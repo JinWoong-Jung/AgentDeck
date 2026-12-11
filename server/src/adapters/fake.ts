@@ -10,6 +10,7 @@ class FakeRuntime implements AgentRuntime {
   private waiting = new Map<string, (a: PermissionAnswer) => void>();
   private stop = false;
   private busy = false;
+  private queue: string[] = [];
   constructor(private meta: SessionMeta, private sink: AgentSink) {}
 
   private async stream(itemId: string, text: string, kind: 'assistant' | 'reasoning' = 'assistant') {
@@ -30,8 +31,17 @@ class FakeRuntime implements AgentRuntime {
   }
 
   async send(text: string, _images: Attachment[]) {
-    if (this.busy) return;
+    if (this.busy) { this.queue.push(text); return; }
     this.busy = true; this.stop = false;
+    const me = this.sink.team.self();
+    if (me && (!me.isLead || /^\[.*(보고|결과)/.test(text) || /위임|팀/.test(text))) {
+      await this.teamTurn(text, me.isLead);
+      this.busy = false;
+      this.sink.setState('idle');
+      const next = this.queue.shift();
+      if (next !== undefined) this.send(next, []);
+      return;
+    }
     if (!this.meta.agentSessionId) {
       this.meta.agentSessionId = randomUUID();
       this.sink.patchMeta({ agentSessionId: this.meta.agentSessionId, model: this.meta.agent === 'claude' ? 'opus' : 'gpt-6.2-sol', slashCommands: ['compact', 'review', 'init', 'cost'] });
@@ -98,9 +108,50 @@ class FakeRuntime implements AgentRuntime {
     }
     this.busy = false;
     this.sink.setState('idle');
+    const next = this.queue.shift();
+    if (next !== undefined) this.send(next, []);
+  }
+
+  private tool(name: string, title: string, output: string) {
+    const id = randomUUID();
+    this.sink.emit({ kind: 'tool_start', itemId: id, tool: name.startsWith('팀') ? 'mcp' : 'bash', name, title });
+    this.sink.emit({ kind: 'tool_end', itemId: id, ok: true, output });
+  }
+
+  /** scripted team behaviour: the lead hands work out, sub-agents do it and report back */
+  private async teamTurn(text: string, isLead: boolean) {
+    const t0 = Date.now();
+    this.sink.emit({ kind: 'turn_start' });
+    this.sink.setState('running');
+    if (isLead && /^\[/.test(text)) {
+      const who = text.match(/^\[(.+?) (보고|결과)/)?.[1] ?? '팀원';
+      await sleep(600);
+      await this.stream(randomUUID(), `${who}의 결과를 확인했습니다. 논문 초안에 반영하겠습니다.`);
+    } else if (isLead) {
+      const members = this.sink.team.members().filter((m) => !m.isLead);
+      this.tool('팀 · 상태 확인', '', members.map((m) => `${m.name}: ${m.role ?? ''}`).join('\n'));
+      await this.stream(randomUUID(), `팀원 ${members.length}명에게 작업을 나눠 맡기겠습니다.`);
+      for (const m of members) {
+        await sleep(500);
+        const msg = `${m.role ?? '작업'} 진행해 주세요: ${text.slice(0, 40)}`;
+        const r = await this.sink.team.delegate(m.name, msg, false);
+        this.tool('팀 · 작업 맡기기', `${m.name} · ${msg}`, r);
+      }
+      await this.stream(randomUUID(), '모두 맡겼습니다. 결과가 오면 정리할게요.');
+    } else {
+      const me = this.sink.team.self();
+      await this.stream(randomUUID(), `${me?.role ?? '맡은 일'}을 시작합니다.`, 'reasoning');
+      for (let i = 0; i < 3 && !this.stop; i++) {
+        await sleep(900 + Math.random() * 900);
+        this.tool(this.meta.agent === 'claude' ? 'Bash' : 'shell', ['ls figures/', 'python make_fig.py --fig 3', 'git diff --stat'][i], 'ok');
+      }
+      await this.stream(randomUUID(), `${me?.role ?? '작업'} 완료했습니다.\n\n- 요청: ${text.slice(0, 60)}\n- 결과: 파일 2개 수정, 확인 완료`);
+    }
+    this.sink.emit({ kind: 'turn_end', status: this.stop ? 'interrupted' : 'completed', durationMs: Date.now() - t0 });
   }
 
   async interrupt() {
+    this.queue = [];
     this.stop = true;
     for (const [reqId, res] of this.waiting) { this.sink.emit({ kind: 'permission_resolved', reqId, decision: 'cancelled' }); res({ choice: 'deny' }); }
     this.waiting.clear();

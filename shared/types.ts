@@ -26,6 +26,12 @@ export interface SessionMeta {
   gitBranch?: string;
   usage?: { inputTokens?: number; outputTokens?: number; costUsd?: number; contextTokens?: number; contextWindow?: number };
   slashCommands?: string[];
+  /** Team: the lead session this one works under (sub-agent). Leads have none. */
+  parentId?: string;
+  /** Team: short role label, e.g. "코드 작업" */
+  role?: string;
+  /** Team: the detailed task given to this sub-agent */
+  task?: string;
 }
 
 export type ToolKind = 'bash' | 'edit' | 'read' | 'search' | 'web' | 'task' | 'mcp' | 'other';
@@ -55,7 +61,7 @@ export type PermissionChoice = 'allow' | 'allow_session' | 'deny';
  * Events whose kind ends in `_delta` are live-only (never persisted).
  */
 export type EventBody =
-  | { kind: 'user_message'; text: string; images?: string[]; queued?: boolean }
+  | { kind: 'user_message'; text: string; images?: string[]; queued?: boolean; from?: { id: string; name: string } }
   | { kind: 'assistant_delta'; itemId: string; text: string; parent?: string }
   | { kind: 'assistant_message'; itemId: string; text: string; parent?: string }
   | { kind: 'reasoning_delta'; itemId: string; text: string }
@@ -121,6 +127,12 @@ export interface CreateSessionReq {
   title?: string;
   /** resume an existing Claude session id / Codex thread id */
   resumeId?: string;
+  /** create as a sub-agent of this lead session */
+  parentId?: string;
+  role?: string;
+  task?: string;
+  /** with a task: start working on it right away (default true) */
+  start?: boolean;
 }
 
 export interface ModelOption { id: string; label: string; description?: string; isDefault?: boolean }

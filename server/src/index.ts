@@ -186,8 +186,20 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   const sm = p.match(/^\/api\/sessions\/([\w-]+)$/);
   if (sm) {
     if (!sessions.get(sm[1])) return json(res, 404, { error: 'not found' });
-    if (method === 'PATCH') { sessions.patch(sm[1], await readJson(req)); return json(res, 200, sessions.get(sm[1])); }
+    if (method === 'PATCH') {
+      const b = await readJson<any>(req);
+      sessions.patch(sm[1], b);
+      if ('parentId' in b || 'role' in b || 'task' in b) sessions.setTeam(sm[1], { parentId: b.parentId, role: b.role, task: b.task });
+      return json(res, 200, sessions.get(sm[1]));
+    }
     if (method === 'DELETE') { sessions.remove(sm[1]); return json(res, 200, { ok: true }); }
+  }
+
+  const fm = p.match(/^\/api\/sessions\/([\w-]+)\/forward$/);
+  if (fm && method === 'POST') {
+    const b = await readJson<{ to: string }>(req);
+    await sessions.forward(fm[1], b.to);
+    return json(res, 200, { ok: true });
   }
 
   if (p === '/api/existing') {

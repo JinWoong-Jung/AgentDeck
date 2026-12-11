@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import type {
   AgentKind, CreateSessionReq, EventBody, ServerMsg, SessionMeta, TimelineEvent,
 } from '../../shared/types.js';
-import type { AgentDriver, AgentRuntime, AgentSink, Attachment, PermissionAnswer } from './adapters/base.js';
+import type { AgentDriver, AgentRuntime, AgentSink, Attachment, PermissionAnswer, TeamApi, TeamMember } from './adapters/base.js';
 import type { Store } from './store.js';
 
 export interface Notifier {
@@ -20,8 +20,17 @@ function gitBranch(cwd: string): Promise<string | undefined> {
   });
 }
 
+const WAIT_MS = 10 * 60_000;
+const REPLY_MAX = 12_000;
+
 export class SessionManager {
   private runtimes = new Map<string, AgentRuntime>();
+  /** sessionId -> callbacks waiting for its turn to end */
+  private turnWaiters = new Map<string, Array<() => void>>();
+  /** sub-agent id -> lead id that should get a report when the sub-agent's turn ends */
+  private reportTo = new Map<string, string>();
+  /** lead id -> timestamps of automatic reports (loop guard) */
+  private reportLog = new Map<string, number[]>();
   /** sessionId -> key -> accumulated live delta (not yet finalized) */
   private live = new Map<string, Map<string, EventBody>>();
 
@@ -68,7 +77,159 @@ export class SessionManager {
         if (cur && cur.state !== state) this.update(id, { state, updatedAt: Date.now() });
       },
       patchMeta: (patch) => this.update(id, patch),
+      team: this.teamApi(id),
     };
+  }
+
+  // ---------------- teams ----------------
+  // A team is one lead session plus the sessions whose parentId points at it.
+
+  children(leadId: string) {
+    return this.store.list().filter((s) => s.parentId === leadId && !s.archived);
+  }
+
+  private leadIdOf(id: string): string | null {
+    const m = this.store.get(id);
+    if (!m) return null;
+    if (m.parentId && this.store.get(m.parentId)) return m.parentId;
+    return this.children(id).length ? id : null;
+  }
+
+  private teamOf(id: string): SessionMeta[] {
+    const lead = this.leadIdOf(id);
+    if (!lead) return [];
+    return [this.store.get(lead)!, ...this.children(lead)];
+  }
+
+  private findMember(fromId: string, target: string): SessionMeta {
+    const team = this.teamOf(fromId).filter((m) => m.id !== fromId);
+    const t = target.trim().toLowerCase();
+    const hit = team.find((m) => m.id === target) ?? team.find((m) => m.title.toLowerCase() === t)
+      ?? team.find((m) => m.title.toLowerCase().includes(t) || (m.role ?? '').toLowerCase().includes(t));
+    if (!hit) throw new Error(`'${target}'라는 팀원이 없습니다. 팀원: ${team.map((m) => m.title).join(', ') || '없음'}`);
+    return hit;
+  }
+
+  /** text of the most recent finished turn (top-level assistant messages after the last user message) */
+  lastReply(id: string, max = REPLY_MAX): string {
+    const evs = this.store.events(id);
+    let i = evs.length - 1;
+    while (i >= 0 && evs[i].kind !== 'user_message') i--;
+    const parts = evs.slice(i + 1).filter((e) => e.kind === 'assistant_message' && !(e as any).parent).map((e: any) => String(e.text));
+    const text = parts.join('\n\n').trim();
+    return text.length > max ? '…' + text.slice(-max) : text;
+  }
+
+  private waitTurnEnd(id: string, ms: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      const list = this.turnWaiters.get(id) ?? [];
+      const done = () => { clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(() => {
+        const l = this.turnWaiters.get(id);
+        if (l) this.turnWaiters.set(id, l.filter((f) => f !== done));
+        resolve(false);
+      }, ms);
+      list.push(done);
+      this.turnWaiters.set(id, list);
+    });
+  }
+
+  private teamApi(id: string): TeamApi {
+    const self = () => this.store.get(id);
+    return {
+      self: () => {
+        const me = self();
+        const lead = this.leadIdOf(id);
+        if (!me || !lead) return null;
+        return { name: me.title, isLead: lead === id, role: me.role, task: me.task, leadName: this.store.get(lead)?.title };
+      },
+      members: () => this.teamOf(id).map((m): TeamMember => ({
+        id: m.id, name: m.title, agent: m.agent, isLead: !m.parentId, role: m.role, task: m.task, state: m.state, pending: m.pending,
+      })),
+      lastReply: (target) => this.lastReply(this.findMember(id, target).id),
+      delegate: async (target, message, wait) => {
+        const me = self()!;
+        const to = this.findMember(id, target);
+        const ended = wait ? this.waitTurnEnd(to.id, WAIT_MS) : null;
+        await this.send(to.id, message, [], { id, name: me.title });
+        if (!ended) {
+          this.reportTo.set(to.id, id);
+          return `${to.title}에게 보냈습니다. 작업이 끝나면 결과가 새 메시지로 자동 보고됩니다.`;
+        }
+        if (!(await ended)) {
+          this.reportTo.set(to.id, id);
+          return `${to.title}가 아직 작업 중입니다 (10분 경과). 끝나면 결과가 자동 보고됩니다.`;
+        }
+        const m = this.store.get(to.id);
+        return `[${to.title} 결과 · ${m?.state === 'error' ? '오류' : '완료'}]\n\n${this.lastReply(to.id) || '(답변 없음)'}`;
+      },
+      report: async (message) => {
+        const me = self()!;
+        const lead = this.leadIdOf(id);
+        if (!lead || lead === id) throw new Error('보고할 리더가 없습니다');
+        await this.send(lead, message, [], { id, name: me.title });
+        return '리더에게 보고했습니다.';
+      },
+    };
+  }
+
+  /** after a sub-agent finishes work its lead handed over, pass the result back */
+  private autoReport(subId: string, status: string) {
+    const leadId = this.reportTo.get(subId);
+    if (!leadId) return;
+    this.reportTo.delete(subId);
+    const sub = this.store.get(subId);
+    const lead = this.store.get(leadId);
+    if (!sub || !lead || lead.archived) return;
+    const now = Date.now();
+    const log = (this.reportLog.get(leadId) ?? []).filter((t) => now - t < 30 * 60_000);
+    if (log.length >= 30) {
+      this.emit(leadId, { kind: 'info', level: 'warn', text: '자동 보고가 30분 동안 30번을 넘어 잠시 멈췄습니다. 루프가 아닌지 확인해 주세요.' });
+      return;
+    }
+    log.push(now);
+    this.reportLog.set(leadId, log);
+    const label = status === 'completed' ? '완료' : status === 'interrupted' ? '중단됨' : '실패';
+    const body = `[${sub.title} 보고 · ${label}]\n\n${this.lastReply(subId) || '(답변 없음)'}`;
+    this.send(leadId, body, [], { id: subId, name: sub.title }).catch(() => {});
+  }
+
+  /** forward a member's latest reply to another session (manual bridge from the team view) */
+  async forward(fromId: string, toId: string) {
+    const from = this.store.get(fromId);
+    if (!from || !this.store.get(toId)) throw new Error('no such session');
+    const text = this.lastReply(fromId);
+    if (!text) throw new Error('전달할 답변이 없습니다');
+    await this.send(toId, `[${from.title}의 결과]\n\n${text}`, [], { id: fromId, name: from.title });
+  }
+
+  private notifyTeamChange(ids: Iterable<string | undefined>) {
+    for (const id of new Set(ids)) if (id) this.runtimes.get(id)?.teamChanged?.();
+  }
+
+  setTeam(id: string, p: { parentId?: string | null; role?: string; task?: string }) {
+    const me = this.store.get(id);
+    if (!me) throw new Error('no such session');
+    const touched = [id, me.parentId, ...this.children(id).map((c) => c.id)];
+    const patch: Partial<SessionMeta> = {};
+    if (p.parentId !== undefined) {
+      if (p.parentId) {
+        const lead = this.store.get(p.parentId);
+        if (!lead) throw new Error('리더 세션이 없습니다');
+        if (p.parentId === id) throw new Error('자기 자신을 리더로 정할 수 없습니다');
+        if (lead.parentId) throw new Error('서브에이전트 아래에는 다시 서브에이전트를 둘 수 없습니다');
+        if (this.children(id).length) throw new Error('이미 서브에이전트가 있는 세션은 다른 팀에 들어갈 수 없습니다');
+        patch.parentId = p.parentId;
+        touched.push(p.parentId, ...this.children(p.parentId).map((c) => c.id));
+      } else {
+        patch.parentId = undefined;
+        this.reportTo.delete(id);
+      }
+    }
+    if (typeof p.role === 'string') patch.role = p.role.trim().slice(0, 60) || undefined;
+    if (typeof p.task === 'string') patch.task = p.task.trim().slice(0, 4000) || undefined;
+    this.update(id, patch);
+    this.notifyTeamChange(touched);
   }
 
   private emit(id: string, body: EventBody) {
@@ -109,6 +270,14 @@ export class SessionManager {
         body.status === 'completed' && lastText ? String(lastText.text).slice(0, 160) : msg);
     }
     this.update(id, patch);
+
+    if (body.kind === 'turn_end') {
+      const waiters = this.turnWaiters.get(id);
+      this.turnWaiters.delete(id);
+      waiters?.forEach((f) => f());
+      if (!waiters?.length) setTimeout(() => this.autoReport(id, body.status), 0);
+      else this.reportTo.delete(id);
+    }
   }
 
   private runtime(id: string): AgentRuntime {
@@ -125,6 +294,8 @@ export class SessionManager {
     const driver = this.drivers[req.agent];
     if (!driver) throw new Error(`unknown agent ${req.agent}`);
     if (!existsSync(req.cwd) || !statSync(req.cwd).isDirectory()) throw new Error(`폴더가 없습니다: ${req.cwd}`);
+    const lead = req.parentId ? this.store.get(req.parentId) : undefined;
+    if (req.parentId && (!lead || lead.parentId)) throw new Error('리더로 지정할 수 없는 세션입니다');
     const info = await driver.info();
     const now = Date.now();
     const meta: SessionMeta = {
@@ -140,6 +311,9 @@ export class SessionManager {
       updatedAt: now,
       pending: 0,
       gitBranch: await gitBranch(req.cwd),
+      parentId: lead?.id,
+      role: req.role?.trim().slice(0, 60) || undefined,
+      task: req.task?.trim().slice(0, 4000) || undefined,
     };
     this.store.put(meta);
     this.broadcast({ t: 'session', session: meta });
@@ -152,20 +326,29 @@ export class SessionManager {
         this.store.append(meta.id, { kind: 'info', level: 'warn', text: `이전 기록을 불러오지 못했습니다: ${e?.message ?? e}` });
       }
     }
-    if (req.prompt || req.images?.length) {
+    if (lead) this.notifyTeamChange([lead.id, ...this.children(lead.id).map((c) => c.id)]);
+    // a sub-agent created with a task starts on it right away
+    let prompt = req.prompt;
+    if (!prompt && lead && meta.task && req.start !== false) {
+      prompt = `[AgentDeck 팀] 당신은 '${lead.title}' 팀의 서브에이전트 '${meta.title}'입니다.`
+        + (meta.role ? ` 역할: ${meta.role}.` : '') + `\n\n${meta.task}`;
+    }
+    if (prompt || req.images?.length) {
       // do not wait for the turn: a turn can sit on an approval for hours
-      this.send(meta.id, req.prompt ?? '', req.images ?? []).catch((e) =>
+      this.send(meta.id, prompt ?? '', req.images ?? []).catch((e) =>
         this.emit(meta.id, { kind: 'info', level: 'error', text: `시작하지 못했습니다: ${e?.message ?? e}` }));
     }
     return this.store.get(meta.id)!;
   }
 
-  async send(id: string, text: string, imageIds: string[]) {
+  async send(id: string, text: string, imageIds: string[], from?: { id: string; name: string }) {
     const meta = this.store.get(id);
     if (!meta) throw new Error('no such session');
     const images = imageIds.map((u) => this.resolveUpload(u)).filter((a): a is Attachment => !!a);
     const queued = meta.state === 'running' || meta.state === 'waiting';
-    this.emit(id, { kind: 'user_message', text, images: imageIds.length ? imageIds : undefined, queued: queued || undefined });
+    this.emit(id, { kind: 'user_message', text, images: imageIds.length ? imageIds : undefined, queued: queued || undefined, from });
+    // the user talking to a sub-agent directly cancels a pending automatic report
+    if (!from) this.reportTo.delete(id);
     if (meta.archived) this.update(id, { archived: false });
     const rt = this.runtime(id);
     rt.send(text, images).catch((e) => {
@@ -214,6 +397,9 @@ export class SessionManager {
   }
 
   remove(id: string) {
+    const kids = this.children(id);
+    for (const c of kids) this.update(c.id, { parentId: undefined });
+    this.notifyTeamChange(kids.map((c) => c.id));
     this.closeRuntime(id);
     this.store.remove(id);
     this.broadcast({ t: 'session_removed', sessionId: id });

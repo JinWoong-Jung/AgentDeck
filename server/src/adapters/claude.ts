@@ -1,12 +1,13 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import {
-  query, listSessions, getSessionMessages,
+  query, listSessions, getSessionMessages, createSdkMcpServer, tool,
   type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type PermissionResult, type PermissionUpdate,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentInfo, EventBody, ExistingSession, FileDiff, SessionMeta, Question } from '../../../shared/types.js';
 import {
-  type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer,
+  type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer, type TeamApi,
   simpleDiff, toolKindFromName, truncate,
 } from './base.js';
 
@@ -83,12 +84,23 @@ function describeTool(name: string, input: any): { title: string; diffs?: FileDi
     case 'WebSearch': return { title: input?.query ?? '' };
     case 'Task': case 'Agent': return { title: input?.description ?? input?.subagent_type ?? '' };
     case 'Skill': return { title: input?.skill ?? input?.command ?? '' };
+    case 'mcp__agentdeck__delegate': return { title: `${input?.agent ?? ''}${input?.wait ? ' (결과 대기)' : ''} · ${short(String(input?.message ?? ''))}` };
+    case 'mcp__agentdeck__read_result': return { title: String(input?.agent ?? '') };
+    case 'mcp__agentdeck__report_to_lead': return { title: short(String(input?.message ?? '')) };
+    case 'mcp__agentdeck__team_status': return { title: '' };
     default: {
       const s = input && typeof input === 'object' ? JSON.stringify(input) : String(input ?? '');
       return { title: short(s) };
     }
   }
 }
+
+const TEAM_LABELS: Record<string, string> = {
+  mcp__agentdeck__delegate: '팀 · 작업 맡기기',
+  mcp__agentdeck__read_result: '팀 · 결과 읽기',
+  mcp__agentdeck__report_to_lead: '팀 · 리더에게 보고',
+  mcp__agentdeck__team_status: '팀 · 상태 확인',
+};
 
 function patchToDiff(path: string, structuredPatch: any[]): FileDiff | undefined {
   if (!Array.isArray(structuredPatch) || !structuredPatch.length) return undefined;
@@ -172,7 +184,7 @@ class ClaudeTranslator {
     if (name === 'AskUserQuestion' || name === 'ExitPlanMode') { this.hiddenTools.add(id); return; }
     const d = describeTool(name, input);
     this.emit({
-      kind: 'tool_start', itemId: id, tool: toolKindFromName(name), name, title: d.title,
+      kind: 'tool_start', itemId: id, tool: toolKindFromName(name), name: TEAM_LABELS[name] ?? name, title: d.title,
       input, diffs: d.diffs, parent: parent ?? undefined,
     });
   }
@@ -200,6 +212,50 @@ class ClaudeTranslator {
   }
 }
 
+// ---------- team tools ----------
+// A lead gets tools to hand work to its sub-agents (Claude or Codex sessions) and read their results.
+
+const TEAM_PREFIX = 'mcp__agentdeck__';
+
+function text(t: string) { return { content: [{ type: 'text' as const, text: t }] }; }
+
+function teamServer(team: TeamApi) {
+  const status = tool('team_status', '이 AgentDeck 팀의 리더와 서브에이전트 목록, 각자의 역할·작업·현재 상태를 봅니다.', {}, async () => {
+    const lines = team.members().map((m) =>
+      `- ${m.name} (${m.agent === 'claude' ? 'Claude Code' : 'Codex'}${m.isLead ? ', 리더' : ''}) · 상태: ${m.state}${m.pending ? ` · 사용자 승인 대기 ${m.pending}건` : ''}`
+      + (m.role ? `\n  역할: ${m.role}` : '') + (m.task ? `\n  작업: ${m.task.slice(0, 400)}` : ''));
+    return text(lines.join('\n') || '팀이 없습니다.');
+  });
+  const delegate = tool('delegate',
+    '서브에이전트에게 작업을 보냅니다. 서브에이전트는 별도 세션(자기 컨텍스트, 자기 폴더)에서 일합니다. '
+    + 'wait=true면 그 작업이 끝날 때까지 기다렸다가 결과를 돌려받고(최대 10분), false면 바로 돌아오고 끝나면 결과가 새 메시지로 보고됩니다. '
+    + '여러 서브에이전트에게 동시에 맡길 때는 wait=false로 보내세요.',
+    { agent: z.string().describe('서브에이전트 이름 (team_status에 나온 이름)'), message: z.string().describe('맡길 작업. 필요한 맥락을 모두 담아 주세요.'), wait: z.boolean().optional() },
+    async (a) => {
+      try { return text(await team.delegate(a.agent, a.message, !!a.wait)); } catch (e: any) { return { ...text(String(e?.message ?? e)), isError: true }; }
+    });
+  const read = tool('read_result', '팀원의 가장 최근 작업 결과(마지막 답변)를 읽습니다.', { agent: z.string() }, async (a) => {
+    try { return text(team.lastReply(a.agent) || '(아직 답변이 없습니다)'); } catch (e: any) { return { ...text(String(e?.message ?? e)), isError: true }; }
+  });
+  const report = tool('report_to_lead', '리더 에이전트에게 진행 상황이나 질문을 보냅니다. (서브에이전트용)', { message: z.string() }, async (a) => {
+    try { return text(await team.report(a.message)); } catch (e: any) { return { ...text(String(e?.message ?? e)), isError: true }; }
+  });
+  return createSdkMcpServer({ name: 'agentdeck', version: '0.1.0', tools: [status, delegate, read, report] });
+}
+
+function teamPrompt(team: TeamApi): string | undefined {
+  const me = team.self();
+  if (!me) return undefined;
+  if (me.isLead) {
+    return `# AgentDeck 팀\n당신은 AgentDeck 팀의 리더 '${me.name}'입니다. 서브에이전트들이 각자 별도 세션에서 일합니다. `
+      + `agentdeck 도구(team_status, delegate, read_result)로 팀원 상태를 보고 작업을 맡기세요. 각 서브에이전트의 역할에 맞는 일을 맡기고, 받은 결과를 종합하세요. `
+      + `"[이름 보고 · …]"로 시작하는 메시지는 서브에이전트가 보낸 결과입니다.`;
+  }
+  return `# AgentDeck 팀\n당신은 리더 '${me.leadName}' 아래의 서브에이전트 '${me.name}'입니다.`
+    + (me.role ? ` 역할: ${me.role}.` : '') + (me.task ? `\n맡은 작업: ${me.task}` : '')
+    + `\n리더가 보낸 메시지에는 출처가 표시됩니다. 작업을 마치면 결과를 분명하게 정리해 답하세요(자동으로 리더에게 전달됩니다). 리더에게 따로 알릴 것이 있으면 report_to_lead를 쓰세요.`;
+}
+
 class ClaudeRuntime implements AgentRuntime {
   private q: Query | null = null;
   private input: InputQueue | null = null;
@@ -221,6 +277,7 @@ class ClaudeRuntime implements AgentRuntime {
     this.input = new InputQueue();
     const mode = this.meta.mode as PermissionMode;
     this.bypassAllowed = mode === 'bypassPermissions';
+    const append = teamPrompt(this.sink.team);
     this.q = query({
       prompt: this.input,
       options: {
@@ -231,7 +288,8 @@ class ClaudeRuntime implements AgentRuntime {
         resume: this.meta.agentSessionId,
         includePartialMessages: true,
         settingSources: ['user', 'project', 'local'],
-        systemPrompt: { type: 'preset', preset: 'claude_code' },
+        systemPrompt: { type: 'preset', preset: 'claude_code', ...(append ? { append } : {}) },
+        mcpServers: append ? { agentdeck: teamServer(this.sink.team) } : undefined,
         pathToClaudeCodeExecutable: this.bin,
         canUseTool: (toolName: string, input: Record<string, unknown>, opts: any) => this.canUseTool(toolName, input, opts),
         stderr: (d: string) => { if (/error/i.test(d)) console.error('[claude]', d.trim()); },
@@ -321,6 +379,7 @@ class ClaudeRuntime implements AgentRuntime {
   }
 
   private canUseTool(toolName: string, input: Record<string, unknown>, opts: any): Promise<PermissionResult> {
+    if (toolName.startsWith(TEAM_PREFIX)) return Promise.resolve({ behavior: 'allow', updatedInput: input });
     const reqId = randomUUID();
     const toolUseID: string = opts?.toolUseID ?? reqId;
     return new Promise<PermissionResult>((resolve) => {
@@ -397,6 +456,12 @@ class ClaudeRuntime implements AgentRuntime {
   }
 
   private restartAfterTurn = false;
+
+  teamChanged() {
+    // team tools and the team prompt are fixed when the CLI starts; pick up changes on the next message
+    if (!this.q) return;
+    if (this.running) this.restartAfterTurn = true; else this.stopQuery();
+  }
 
   private stopQuery() {
     const q = this.q;

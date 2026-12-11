@@ -7,6 +7,39 @@ export interface AgentSink {
   emit(body: EventBody): void;
   setState(state: SessionState): void;
   patchMeta(patch: Partial<SessionMeta>): void;
+  /** Team operations, scoped to this session. Lets a lead hand work to its sub-agents. */
+  team: TeamApi;
+}
+
+export interface TeamMember {
+  id: string;
+  name: string;
+  agent: AgentKind;
+  isLead: boolean;
+  role?: string;
+  task?: string;
+  state: SessionState;
+  pending: number;
+}
+
+export interface TeamSelf {
+  name: string;
+  isLead: boolean;
+  role?: string;
+  task?: string;
+  leadName?: string;
+}
+
+export interface TeamApi {
+  /** null when this session is not part of a team */
+  self(): TeamSelf | null;
+  members(): TeamMember[];
+  /** latest reply of a member (text of the last finished turn) */
+  lastReply(target: string): string;
+  /** send work to a member; with wait, resolves with its reply once its turn ends */
+  delegate(target: string, message: string, wait: boolean): Promise<string>;
+  /** send a message to the lead */
+  report(message: string): Promise<string>;
 }
 
 export interface Attachment { path: string; mime: string }
@@ -26,6 +59,8 @@ export interface AgentRuntime {
   setMode(mode: string): Promise<void>;
   setModel(model: string): Promise<void>;
   close(): void;
+  /** the session joined or left a team, or its role changed */
+  teamChanged?(): void;
 }
 
 export interface AgentDriver {
