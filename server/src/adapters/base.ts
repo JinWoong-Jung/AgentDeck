@@ -68,6 +68,7 @@ export interface AgentRuntime {
   answer(reqId: string, ans: PermissionAnswer): boolean;
   setMode(mode: string): Promise<void>;
   setModel(model: string): Promise<void>;
+  setEffort(effort: string): Promise<void>;
   close(): void;
   /** the session joined or left a team, or its role changed */
   teamChanged?(): void;

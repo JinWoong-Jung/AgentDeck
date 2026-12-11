@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
-import { ArrowUp, Square, ImagePlus, X, Shield, Cpu } from 'lucide-react';
+import { ArrowUp, Square, ImagePlus, X, Shield, Cpu, Gauge } from 'lucide-react';
 import type { AgentInfo, SessionMeta, SlashCommand } from '../../../shared/types';
 import { actions, api, toast, uploadImage } from '../store';
 import { Select } from './ui';
@@ -102,6 +102,16 @@ export function Composer({ session, info }: { session: SessionMeta; info?: Agent
   const models = (info?.models ?? []).map((m) => ({ id: m.id, label: m.label, description: m.description }));
   if (session.model && !models.some((m) => m.id === session.model)) models.push({ id: session.model, label: session.model, description: undefined });
 
+  // effort levels of the chosen model (a model may list its own), with the agent's default first
+  const modelOpt = info?.models.find((m) => m.id === (session.model ?? ''))
+    ?? info?.models.find((m) => session.agent === 'claude' && !!session.model && (session.model.includes(m.id) || m.id.includes(session.model)) && m.id !== '');
+  const noEffort = session.agent === 'claude' && /haiku-4/i.test(session.model ?? '');
+  const levels = noEffort ? [] : modelOpt?.efforts ?? info?.efforts ?? [];
+  const efforts = levels.length
+    ? [{ id: '', label: '기본', description: session.agent === 'claude' ? '설정이나 모델의 기본 노력치' : 'config.toml이나 모델의 기본 노력치' }, ...levels]
+    : [];
+  if (efforts.length && session.effort && !efforts.some((e) => e.id === session.effort)) efforts.push({ id: session.effort, label: session.effort, description: '이 모델은 이 단계를 지원하지 않을 수 있습니다' });
+
   return (
     <div className="relative mx-auto w-full max-w-[860px] px-3 pb-3 sm:px-6 sm:pb-5">
       {typingCommand && (slash.length > 0 || commands.loading) && (
@@ -174,6 +184,10 @@ export function Composer({ session, info }: { session: SessionMeta; info?: Agent
           {models.length > 0 && (
             <Select compact up value={session.model ?? ''} options={models} onChange={(m) => actions.setModel(session.id, m)}
               icon={<Cpu size={14} className="text-muted" />} className="hidden min-w-0 sm:block" />
+          )}
+          {efforts.length > 0 && (
+            <Select compact up value={session.effort ?? ''} options={efforts} onChange={(e) => actions.setEffort(session.id, e)}
+              icon={<Gauge size={14} className="text-muted" />} className="min-w-0" />
           )}
           <div className="flex-1" />
           {running && (

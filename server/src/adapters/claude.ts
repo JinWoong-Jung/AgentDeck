@@ -30,6 +30,15 @@ const FALLBACK_MODELS = [
   { id: 'haiku', label: 'Haiku' },
 ];
 
+// Claude Code's effort levels; a model without a level runs at the nearest one it has
+const EFFORTS = [
+  { id: 'low', label: 'Low', description: '빠르고 가볍게. 간단한 작업' },
+  { id: 'medium', label: 'Medium', description: '속도와 품질의 균형' },
+  { id: 'high', label: 'High', description: '깊게 생각합니다' },
+  { id: 'xhigh', label: 'Extra high', description: '더 깊게. 지원하지 않는 모델은 High' },
+  { id: 'max', label: 'Max', description: '가장 깊게. 이 세션에만 적용, 토큰을 많이 씁니다' },
+];
+
 /** Async queue used as the streaming prompt of a Claude query. */
 class InputQueue implements AsyncIterable<SDKUserMessage> {
   private items: SDKUserMessage[] = [];
@@ -318,6 +327,7 @@ class ClaudeRuntime implements AgentRuntime {
       options: {
         cwd: this.meta.cwd,
         model: this.meta.model || undefined,
+        effort: (this.meta.effort || undefined) as any,
         permissionMode: mode,
         allowDangerouslySkipPermissions: this.bypassAllowed || undefined,
         resume: this.meta.agentSessionId,
@@ -574,6 +584,17 @@ class ClaudeRuntime implements AgentRuntime {
     this.sink.patchMeta({ model });
   }
 
+  async setEffort(effort: string) {
+    this.meta.effort = effort || undefined;
+    if (this.q) {
+      try { await this.q.applyFlagSettings({ effortLevel: (effort || null) as any }); } catch (e: any) {
+        this.sink.emit({ kind: 'info', level: 'warn', text: `노력치를 바꾸지 못했습니다: ${e?.message ?? e}` });
+        return;
+      }
+    }
+    this.sink.patchMeta({ effort: effort || undefined });
+  }
+
   /** the command list of the running CLI, if there is one */
   async liveCommands(): Promise<SlashCommand[] | null> {
     if (!this.q) return null;
@@ -611,12 +632,12 @@ export class ClaudeDriver implements AgentDriver {
     if (this.bin && !existsSync(this.bin)) {
       return {
         agent: 'claude', available: false, error: 'claude CLI를 찾을 수 없습니다 (npm i -g @anthropic-ai/claude-code)',
-        models: FALLBACK_MODELS, modes: MODES, defaultMode: 'default',
+        models: FALLBACK_MODELS, efforts: EFFORTS, modes: MODES, defaultMode: 'default',
       };
     }
     return {
       agent: 'claude', available: true, version: this.choice.version,
-      models: this.cachedModels ?? FALLBACK_MODELS,
+      models: this.cachedModels ?? FALLBACK_MODELS, efforts: EFFORTS,
       modes: MODES, defaultMode: 'default',
     };
   }

@@ -675,6 +675,11 @@ export class SessionManager {
     if (rt) await rt.setModel(model); else this.update(id, { model: model || undefined });
   }
 
+  async setEffort(id: string, effort: string) {
+    const rt = this.runtimes.get(id);
+    if (rt) await rt.setEffort(effort); else this.update(id, { effort: effort || undefined });
+  }
+
   markRead(id: string) {
     const m = this.store.get(id);
     if (m?.unread) this.update(id, { unread: false });

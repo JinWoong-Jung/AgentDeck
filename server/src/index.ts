@@ -347,6 +347,7 @@ wss.on('connection', (ws) => {
           break;
         case 'set_mode': await sessions.setMode(msg.sessionId, msg.mode); break;
         case 'set_model': await sessions.setModel(msg.sessionId, msg.model); break;
+        case 'set_effort': await sessions.setEffort(msg.sessionId, String(msg.effort ?? '')); break;
         case 'mark_read': sessions.markRead(msg.sessionId); break;
       }
     } catch (e: any) {

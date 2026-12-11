@@ -279,6 +279,7 @@ export const actions = {
   },
   setMode(sessionId: string, mode: string) { wsSend({ t: 'set_mode', sessionId, mode }); },
   setModel(sessionId: string, model: string) { wsSend({ t: 'set_model', sessionId, model }); },
+  setEffort(sessionId: string, effort: string) { wsSend({ t: 'set_effort', sessionId, effort }); },
   markRead(sessionId: string) { wsSend({ t: 'mark_read', sessionId }); },
   async rename(id: string, title: string) { await api(`/api/sessions/${id}`, { method: 'PATCH', json: { title } }); },
   async pin(id: string, pinned: boolean) { await api(`/api/sessions/${id}`, { method: 'PATCH', json: { pinned } }); },

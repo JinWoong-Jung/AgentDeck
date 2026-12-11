@@ -11,6 +11,8 @@ export interface SessionMeta {
   title: string;
   cwd: string;
   model?: string;
+  /** reasoning effort; missing means the agent's default */
+  effort?: string;
   /** Claude: PermissionMode. Codex: 'read-only' | 'auto' | 'full-access'. */
   mode: string;
   /** Claude session_id / Codex thread id, once known. Used to resume. */
@@ -166,6 +168,7 @@ export type ClientMsg =
   | { t: 'permission'; sessionId: string; reqId: string; choice: PermissionChoice; message?: string; answers?: Record<string, string[]>; nextMode?: string }
   | { t: 'set_mode'; sessionId: string; mode: string }
   | { t: 'set_model'; sessionId: string; model: string }
+  | { t: 'set_effort'; sessionId: string; effort: string }
   | { t: 'mark_read'; sessionId: string }
   /** which session this tab is showing and whether the tab is visible (suppresses push for it) */
   | { t: 'focus'; sessionId: string | null; visible: boolean }
@@ -204,7 +207,15 @@ export interface CreateSessionReq {
   start?: boolean;
 }
 
-export interface ModelOption { id: string; label: string; description?: string; isDefault?: boolean }
+/** how hard the model thinks: Claude low…max, Codex minimal…xhigh */
+export interface EffortOption { id: string; label: string; description?: string }
+
+export interface ModelOption {
+  id: string; label: string; description?: string; isDefault?: boolean;
+  /** effort levels this model takes; missing means the agent's list, empty means none */
+  efforts?: EffortOption[];
+  defaultEffort?: string;
+}
 
 export interface AgentInfo {
   agent: AgentKind;
@@ -212,6 +223,8 @@ export interface AgentInfo {
   version?: string;
   error?: string;
   models: ModelOption[];
+  /** effort levels for models that do not list their own */
+  efforts?: EffortOption[];
   modes: { id: string; label: string; description: string }[];
   defaultMode: string;
 }

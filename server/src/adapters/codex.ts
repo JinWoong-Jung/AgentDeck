@@ -22,6 +22,17 @@ const INIT_PROMPT = 'Generate a file named AGENTS.md that serves as a contributo
   + 'Look at the project structure, build/test commands, coding style and conventions, and write concise, specific guidance '
   + '(project structure, build and test commands, style, testing, commit and PR guidelines). Keep it short and accurate.';
 
+// Codex's reasoning levels, used when a model does not list its own
+const EFFORT_LABELS: Record<string, string> = { none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high' };
+const effortLabel = (e: string) => EFFORT_LABELS[e] ?? e;
+const effortText = (e: string) => CODEX_EFFORTS.find((x) => x.id === e)?.description ?? (e === 'minimal' ? '거의 생각하지 않고 바로 답합니다' : e === 'none' ? '추론 없이 답합니다' : undefined);
+const CODEX_EFFORTS = [
+  { id: 'low', label: 'Low', description: '빠르고 가볍게' },
+  { id: 'medium', label: 'Medium', description: '속도와 품질의 균형' },
+  { id: 'high', label: 'High', description: '깊게 생각합니다' },
+  { id: 'xhigh', label: 'Extra high', description: '가장 깊게. 지원하는 모델만' },
+];
+
 const MODES: AgentInfo['modes'] = [
   { id: 'read-only', label: 'Read only', description: '읽기만 합니다. 수정·실행은 매번 묻습니다' },
   { id: 'auto', label: 'Auto', description: '작업 폴더 안에서는 자동, 밖으로 나가거나 네트워크가 필요하면 묻습니다' },
@@ -335,7 +346,7 @@ class CodexRuntime implements AgentRuntime, Handler {
       const pol = modeToPolicy(this.meta.mode, this.meta.cwd);
       const r = await this.server.request('turn/start', {
         threadId: this.threadId, input, approvalPolicy: pol.approvalPolicy, sandboxPolicy: pol.sandboxPolicy,
-        model: this.meta.model || null,
+        model: this.meta.model || null, effort: this.meta.effort || null,
       });
       if (r?.turn?.id && !this.activeTurn) this.beginTurn(r.turn.id);
     } catch (e: any) {
@@ -521,6 +532,12 @@ class CodexRuntime implements AgentRuntime, Handler {
     this.sink.patchMeta({ model });
   }
 
+  async setEffort(effort: string) {
+    this.meta.effort = effort || undefined;
+    this.sink.patchMeta({ effort: effort || undefined });
+    if (this.activeTurn) this.sink.emit({ kind: 'info', text: '노력치는 다음 턴부터 적용됩니다' });
+  }
+
   async command(name: string, args: string): Promise<boolean> {
     const fail = (e: any) => this.sink.emit({ kind: 'info', level: 'error', text: `/${name} 실패: ${e?.message ?? e}` });
     switch (name) {
@@ -615,11 +632,20 @@ export class CodexDriver implements AgentDriver {
           const r = await withTimeout(this.server.request('model/list', {}), 20000, 'model/list timed out');
           this.models = (r?.data ?? []).filter((m: any) => !m.hidden).map((m: any) => ({
             id: m.model ?? m.id, label: m.displayName ?? m.model, description: m.description, isDefault: m.isDefault,
+            efforts: Array.isArray(m.supportedReasoningEfforts)
+              ? m.supportedReasoningEfforts.map((e: any) => ({ id: String(e.reasoningEffort), label: effortLabel(String(e.reasoningEffort)), description: effortText(String(e.reasoningEffort)) ?? (e.description || undefined) }))
+              : undefined,
+            defaultEffort: m.defaultReasoningEffort || undefined,
           }));
         } catch { this.models = []; }
       }
-      const models = [{ id: '', label: 'Default', description: 'config.toml 기본값', isDefault: true }, ...(this.models ?? [])];
-      return { ...base, available: true, version: this.server.version, models };
+      // "Default" runs the catalog's default model, so it takes that model's levels
+      const def = this.models?.find((m) => m.isDefault);
+      const models = [
+        { id: '', label: 'Default', description: 'config.toml 기본값', isDefault: true, efforts: def?.efforts, defaultEffort: def?.defaultEffort },
+        ...(this.models ?? []),
+      ];
+      return { ...base, available: true, version: this.server.version, models, efforts: CODEX_EFFORTS };
     } catch (e: any) {
       return { ...base, error: String(e?.message ?? e) };
     }

@@ -169,6 +169,7 @@ class FakeRuntime implements AgentRuntime {
 
   async setMode(mode: string) { this.meta.mode = mode; this.sink.patchMeta({ mode }); }
   async setModel(model: string) { this.meta.model = model; this.sink.patchMeta({ model }); }
+  async setEffort(effort: string) { this.meta.effort = effort || undefined; this.sink.patchMeta({ effort: effort || undefined }); }
   close() { this.interrupt(); }
 }
 
@@ -179,6 +180,7 @@ export class FakeDriver implements AgentDriver {
     return {
       agent: this.kind, available: true, version: 'fake',
       models: r?.models?.length ? r.models : [{ id: '', label: 'Default', isDefault: true }],
+      efforts: r?.efforts,
       modes: r?.modes ?? [], defaultMode: r?.defaultMode ?? 'default',
     };
   }

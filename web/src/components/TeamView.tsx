@@ -422,16 +422,6 @@ function TeamCanvas({ team, lead, members, setModal, open, onOpen }: {
                 );
               })}
             </svg>
-            {members.map((m) => {
-              const p = pos(m.s.id);
-              const from = pos(mgr(m.s.id));
-              const c = ctrl(from, p);
-              const mid = { x: 0.25 * from.x + 0.5 * c.x + 0.25 * p.x, y: 0.25 * from.y + 0.5 * c.y + 0.25 * p.y };
-              return m.ref.role ? (
-                <div key={'l' + m.s.id} className="absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border border-line bg-bg px-2.5 py-0.5 text-[11.5px] font-medium text-muted shadow-soft"
-                  style={{ left: mid.x, top: mid.y }}>{m.ref.role}</div>
-              ) : null;
-            })}
             <div className="absolute -translate-x-1/2 -translate-y-1/2" style={{ left: leadPos.x, top: leadPos.y, width: LEAD_W }}>
               {leadNode((e) => onDown(e, LEAD))}
             </div>
@@ -550,10 +540,10 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, 
         </div>
       </div>
 
-      {(role || task) && (
-        <div className="px-3.5 pt-2.5">
-          {role && !lead && <div className="text-[12px] font-semibold text-muted">{role}{manager && manager.id !== team.leadId && <span className="font-normal text-faint"> · {manager.title} 아래</span>}</div>}
-          {task && <div className="line-clamp-2 whitespace-pre-line text-[12.5px] leading-snug text-muted" title={task}>{task}</div>}
+      {!lead && (role || (manager && manager.id !== team.leadId)) && (
+        <div className="px-3.5 pt-3 text-center" title={task ? `${role ?? ''}\n\n${task}`.trim() : role}>
+          {role && <div className="line-clamp-2 text-[13.5px] font-semibold leading-snug text-fg">{role}</div>}
+          {manager && manager.id !== team.leadId && <div className="mt-0.5 text-[11.5px] text-faint">{manager.title} 아래</div>}
         </div>
       )}
 
@@ -754,7 +744,7 @@ function TeamModal({ team, lead, state, onClose }: { team: Team; lead?: SessionM
                 <div className="mt-1.5 text-[12px] leading-relaxed text-faint">Codex는 팀 도구가 없어 아래 에이전트에게 스스로 일을 나눠 주지 못합니다. 이 경우 각 카드의 "지시"로 직접 맡겨 주세요.</div>
               )}
             </Field>
-            <Field label="역할" hint="연결선 위에 표시됩니다">
+            <Field label="역할" hint="카드 가운데에 표시됩니다">
               <input value={role} onChange={(e) => setRole(e.target.value)} placeholder="예: 실험·수치 담당" className={inputCls} />
             </Field>
             <Field label="세부 작업" hint="이 에이전트가 계속 참고합니다">
