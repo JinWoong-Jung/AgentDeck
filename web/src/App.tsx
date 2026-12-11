@@ -1,35 +1,40 @@
 import { useEffect, useState, useCallback } from 'react';
 import clsx from 'clsx';
 import { KeyRound, Loader2 } from 'lucide-react';
-import { boot, login, openSession, useStore, registerSW } from './store';
+import { boot, login, openSession, useStore, registerSW, startUsagePolling } from './store';
 import { Sidebar, Logo } from './components/Sidebar';
 import { SessionView } from './components/SessionView';
+import { TeamPage } from './components/TeamView';
 import { NewSession } from './components/NewSession';
 import { SettingsModal, applyTheme } from './components/Settings';
 import { Button } from './components/ui';
 
-function routeId(): string | null {
-  const m = location.pathname.match(/^\/s\/([\w-]+)/);
-  return m ? m[1] : null;
+type Route = { kind: 's' | 't'; id: string } | null;
+function route(): Route {
+  const m = location.pathname.match(/^\/([st])\/([\w-]+)/);
+  return m ? { kind: m[1] as 's' | 't', id: m[2] } : null;
 }
 
 export default function App() {
   const authed = useStore((s) => s.authed);
   const toast = useStore((s) => s.toast);
   const sessions = useStore((s) => s.sessions);
-  const [id, setId] = useState<string | null>(routeId);
+  const [r, setR] = useState<Route>(route);
+  const id = r?.kind === 's' ? r.id : null;
+  const teamId = r?.kind === 't' ? r.id : null;
   const [mobileNew, setMobileNew] = useState(false);
   const [settings, setSettings] = useState(false);
 
   useEffect(() => { applyTheme(localStorage.getItem('theme') ?? 'system'); boot(); registerSW(); }, []);
   useEffect(() => {
-    const onPop = () => setId(routeId());
+    const onPop = () => setR(route());
     window.addEventListener('popstate', onPop);
     // notification click from the service worker
     navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.open) go(e.data.open); });
     return () => window.removeEventListener('popstate', onPop);
   }, []);
   useEffect(() => { if (authed) openSession(id); }, [id, authed]);
+  useEffect(() => { if (authed) startUsagePolling(); }, [authed]);
 
   // tab title shows how many sessions need an answer
   useEffect(() => {
@@ -38,24 +43,27 @@ export default function App() {
     (navigator as any).setAppBadge?.(n || undefined)?.catch?.(() => {});
   }, [sessions]);
 
-  const go = useCallback((next: string | null) => {
-    const path = next ? `/s/${next}` : '/';
+  const nav = useCallback((next: Route) => {
+    const path = next ? `/${next.kind}/${next.id}` : '/';
     if (location.pathname !== path) history.pushState(null, '', path);
-    setId(next);
+    setR(next);
     setMobileNew(false);
   }, []);
+  const go = useCallback((sid: string | null) => nav(sid ? { kind: 's', id: sid } : null), [nav]);
 
   if (authed === null) return <div className="grid h-full place-items-center"><Loader2 className="animate-spin text-faint" /></div>;
   if (!authed) return <Login />;
 
-  const showMain = !!id || mobileNew;
+  const showMain = !!r || mobileNew;
   return (
     <div className="flex h-full overflow-hidden">
       <aside className={clsx('h-full w-full shrink-0 border-r border-line md:w-[300px]', showMain && 'max-md:hidden')}>
-        <Sidebar currentId={id} onOpen={go} onNew={() => { go(null); setMobileNew(true); }} onSettings={() => setSettings(true)} />
+        <Sidebar currentId={id} currentTeam={teamId} onOpen={go} onOpenTeam={(t) => nav({ kind: 't', id: t })}
+          onNew={() => { go(null); setMobileNew(true); }} onSettings={() => setSettings(true)} />
       </aside>
       <main className={clsx('h-full min-w-0 flex-1', !showMain && 'max-md:hidden')}>
-        {id ? <SessionView key={id} id={id} onBack={() => go(null)} />
+        {teamId ? <TeamPage key={teamId} id={teamId} onBack={() => go(null)} />
+          : id ? <SessionView key={id} id={id} onBack={() => go(null)} />
           : <NewSession onCreated={(s) => go(s.id)} onBack={() => setMobileNew(false)} />}
       </main>
       <SettingsModal open={settings} onClose={() => setSettings(false)} />

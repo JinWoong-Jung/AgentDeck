@@ -7,6 +7,10 @@ const isLauncher = location.protocol === 'file:';
 contextBridge.exposeInMainWorld('agentdeck', {
   desktop: true,
   platform: process.platform,
+  // the app's own version and updates (from GitHub releases)
+  appVersion: () => ipcRenderer.invoke('app:version'),
+  appUpdate: () => ipcRenderer.invoke('app:update'),
+  releasePage: () => ipcRenderer.invoke('app:releasePage'),
   ...(isLauncher ? {
     list: () => ipcRenderer.invoke('servers:list'),
     save: (s) => ipcRenderer.invoke('servers:save', s),

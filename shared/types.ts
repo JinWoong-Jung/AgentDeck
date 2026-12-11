@@ -26,12 +26,71 @@ export interface SessionMeta {
   gitBranch?: string;
   usage?: { inputTokens?: number; outputTokens?: number; costUsd?: number; contextTokens?: number; contextWindow?: number };
   slashCommands?: string[];
-  /** Team: the lead session this one works under (sub-agent). Leads have none. */
-  parentId?: string;
-  /** Team: short role label, e.g. "코드 작업" */
+  /** when turns made outside AgentDeck (e.g. the same conversation in a terminal) last showed up */
+  externalAt?: number;
+  /** position in the agent's own transcript up to which AgentDeck has shown everything */
+  syncCursor?: string;
+}
+
+/** A sub-agent in a team, with what it was asked to do. */
+export interface TeamMemberRef {
+  sessionId: string;
+  /** short role label, e.g. "코드 작업" */
   role?: string;
-  /** Team: the detailed task given to this sub-agent */
+  /** the detailed task given to this sub-agent */
   task?: string;
+}
+
+/**
+ * A team is built on its own page from sessions that are already open:
+ * one main agent (lead) plus sub-agents. A session belongs to at most one team.
+ */
+export interface Team {
+  id: string;
+  name: string;
+  /** what the whole team works toward; given to the lead */
+  goal?: string;
+  leadId: string | null;
+  members: TeamMemberRef[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UsageWindow {
+  /** e.g. "5시간", "주간", "주간 · Opus" */
+  label: string;
+  /** 0-100, null when unknown */
+  usedPercent: number | null;
+  /** epoch ms */
+  resetsAt: number | null;
+}
+
+export interface AgentUsage {
+  agent: AgentKind;
+  windows: UsageWindow[];
+  plan?: string;
+  error?: string;
+  updatedAt: number;
+}
+
+export interface VersionInfo {
+  /** what is running now */
+  current: string;
+  /** newest available, when known */
+  latest?: string;
+  /** where the binary comes from */
+  source?: string;
+  canUpdate: boolean;
+  note?: string;
+}
+
+export interface UpdateStatus {
+  agentdeck: VersionInfo & { commit?: string; behind?: number };
+  claude: VersionInfo;
+  codex: VersionInfo;
+  /** an update is running right now */
+  running?: string;
+  log?: string;
 }
 
 export type ToolKind = 'bash' | 'edit' | 'read' | 'search' | 'web' | 'task' | 'mcp' | 'other';
@@ -109,10 +168,14 @@ export type ClientMsg =
   | { t: 'ping' };
 
 export type ServerMsg =
-  | { t: 'hello'; sessions: SessionMeta[]; version: string }
+  | { t: 'hello'; sessions: SessionMeta[]; teams: Team[]; version: string }
+  | { t: 'team'; team: Team }
+  | { t: 'team_removed'; teamId: string }
+  | { t: 'usage'; usage: AgentUsage[] }
   | { t: 'session'; session: SessionMeta }
   | { t: 'session_removed'; sessionId: string }
-  | { t: 'history'; sessionId: string; events: TimelineEvent[]; live: EventBody[] }
+  /** reset: replace what the client has (the timeline was reloaded from the agent's own record) */
+  | { t: 'history'; sessionId: string; events: TimelineEvent[]; live: EventBody[]; reset?: boolean }
   | { t: 'event'; sessionId: string; event: TimelineEvent | (EventBody & { seq?: undefined; ts: number }) }
   | { t: 'error'; message: string }
   | { t: 'pong' };
@@ -127,8 +190,8 @@ export interface CreateSessionReq {
   title?: string;
   /** resume an existing Claude session id / Codex thread id */
   resumeId?: string;
-  /** create as a sub-agent of this lead session */
-  parentId?: string;
+  /** add to this team as a sub-agent */
+  teamId?: string;
   role?: string;
   task?: string;
   /** with a task: start working on it right away (default true) */

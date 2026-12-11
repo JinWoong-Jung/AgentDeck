@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import type {
-  AgentKind, CreateSessionReq, EventBody, ServerMsg, SessionMeta, TimelineEvent,
+  AgentKind, CreateSessionReq, EventBody, ServerMsg, SessionMeta, Team, TeamMemberRef, TimelineEvent,
 } from '../../shared/types.js';
 import type { AgentDriver, AgentRuntime, AgentSink, Attachment, PermissionAnswer, TeamApi, TeamMember } from './adapters/base.js';
 import type { Store } from './store.js';
@@ -21,6 +22,20 @@ function gitBranch(cwd: string): Promise<string | undefined> {
 }
 
 const WAIT_MS = 10 * 60_000;
+const SYNC_MS = 2000;
+
+interface SyncState {
+  agentId: string;
+  path: string | null;
+  /** when to look for the transcript file again if it was not found */
+  retryAt: number;
+  sig: string;
+  /** AgentDeck itself wrote to the transcript; skip ahead instead of importing */
+  own: boolean;
+  /** ignore the file until then (our own process may still be flushing) */
+  quietUntil: number;
+  lastImport: number;
+}
 const REPLY_MAX = 12_000;
 
 export class SessionManager {
@@ -33,6 +48,12 @@ export class SessionManager {
   private reportLog = new Map<string, number[]>();
   /** sessionId -> key -> accumulated live delta (not yet finalized) */
   private live = new Map<string, Map<string, EventBody>>();
+  /** following transcripts written outside AgentDeck */
+  private sync = new Map<string, SyncState>();
+  private syncTimer: NodeJS.Timeout;
+  private polling = false;
+  /** sessions whose agent process should restart once their turn ends (new CLI version) */
+  private reloadAfterTurn = new Set<string>();
 
   constructor(
     private store: Store,
@@ -51,6 +72,101 @@ export class SessionManager {
         store.put({ ...s, pending: 0 });
       }
     }
+    this.syncTimer = setInterval(() => { this.pollSync().catch((e) => console.error('[sync]', e?.message ?? e)); }, SYNC_MS);
+  }
+
+  // ---------------- following the same conversation outside AgentDeck ----------------
+  // A Claude/Codex session opened here can also be used in a terminal (or by Remote Control).
+  // Its transcript file is watched; turns that AgentDeck did not run are imported as they appear.
+
+  private syncState(m: SessionMeta): SyncState | null {
+    if (!m.agentSessionId) return null;
+    let st = this.sync.get(m.id);
+    if (!st || st.agentId !== m.agentSessionId) {
+      st = { agentId: m.agentSessionId, path: null, retryAt: 0, sig: '', own: false, quietUntil: 0, lastImport: 0 };
+      this.sync.set(m.id, st);
+    }
+    return st;
+  }
+
+  /** forget the read position; the next poll starts from the current end of the transcript */
+  private resetSync(id: string) {
+    const m = this.store.get(id);
+    const st = m && this.syncState(m);
+    if (st) { st.own = true; st.sig = ''; }
+  }
+
+  private stopSync(id: string) { this.sync.delete(id); }
+
+  /** AgentDeck is about to write to the transcript itself */
+  private markOwn(id: string, quietMs = 0) {
+    const m = this.store.get(id);
+    const st = m && this.syncState(m);
+    if (!st) return;
+    st.own = true;
+    st.quietUntil = Math.max(st.quietUntil, Date.now() + quietMs);
+  }
+
+  private async pollSync() {
+    if (this.polling) return;
+    this.polling = true;
+    try {
+      for (const m of this.store.list()) {
+        if (m.archived || !m.agentSessionId) continue;
+        const d = this.drivers[m.agent];
+        if (!d.readTranscript || !d.transcriptPath) continue;
+        const st = this.syncState(m)!;
+        const now = Date.now();
+        if (!st.path) {
+          if (now < st.retryAt) continue;
+          st.path = await d.transcriptPath(m.agentSessionId, m.cwd).catch(() => null);
+          if (!st.path) { st.retryAt = now + 30_000; continue; }
+        }
+        const s = await stat(st.path).catch(() => null);
+        if (!s) { st.path = null; st.retryAt = now + 30_000; continue; }
+        const sig = `${s.size}:${s.mtimeMs}`;
+        if (sig === st.sig) continue;
+        const cur = this.store.get(m.id);
+        if (!cur || cur.agentSessionId !== st.agentId) continue;
+        // our own turn is writing this file right now
+        if (cur.state === 'running' || cur.state === 'waiting' || cur.state === 'starting') { st.own = true; continue; }
+        if (now < st.quietUntil) continue;
+        st.sig = sig;
+        if (st.own || !cur.syncCursor) {
+          st.own = false;
+          const r = await d.readTranscript(st.agentId, cur.cwd).catch(() => null);
+          if (r && r.cursor !== cur.syncCursor) this.update(m.id, { syncCursor: r.cursor });
+          continue;
+        }
+        // codex answers thread/read from memory while the thread is loaded here; release it to read the file
+        if (m.agent === 'codex' && this.runtimes.has(m.id)) {
+          this.closeRuntime(m.id);
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        const r = await d.readTranscript(st.agentId, cur.cwd, cur.syncCursor).catch((e) => {
+          console.error('[sync]', m.title, e?.message ?? e);
+          return null;
+        });
+        if (!r) continue;
+        if (r.events.length) this.importExternal(m.id, st, r.events);
+        this.update(m.id, { syncCursor: r.cursor });
+      }
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  private importExternal(id: string, st: SyncState, events: EventBody[]) {
+    const now = Date.now();
+    if (now - st.lastImport > 5 * 60_000) {
+      this.emit(id, { kind: 'info', text: 'AgentDeck 밖(터미널 등)에서 이어진 대화를 가져왔습니다.' });
+    }
+    st.lastImport = now;
+    for (const e of events) this.emit(id, e, true);
+    // the agent process here still holds the old conversation; restart it so the next message resumes from disk
+    const rt = this.runtimes.get(id);
+    if (rt) this.closeRuntime(id);
+    this.update(id, { externalAt: now, unread: true });
   }
 
   list() { return this.store.list(); }
@@ -82,17 +198,30 @@ export class SessionManager {
   }
 
   // ---------------- teams ----------------
-  // A team is one lead session plus the sessions whose parentId points at it.
+  // A team is built on its own page: one lead session and sub-agent sessions picked from the open ones.
+
+  teams() { return this.store.teamList(); }
+
+  /** the team a session is in, as lead or sub-agent */
+  teamFor(id: string): Team | undefined {
+    return this.store.teamList().find((t) => t.leadId === id || t.members.some((m) => m.sessionId === id));
+  }
+
+  private ref(id: string): TeamMemberRef | undefined {
+    return this.teamFor(id)?.members.find((m) => m.sessionId === id);
+  }
 
   children(leadId: string) {
-    return this.store.list().filter((s) => s.parentId === leadId && !s.archived);
+    const t = this.store.teamList().find((x) => x.leadId === leadId);
+    return (t?.members ?? []).map((m) => this.store.get(m.sessionId)).filter((m): m is SessionMeta => !!m && !m.archived);
   }
 
   private leadIdOf(id: string): string | null {
-    const m = this.store.get(id);
-    if (!m) return null;
-    if (m.parentId && this.store.get(m.parentId)) return m.parentId;
-    return this.children(id).length ? id : null;
+    const t = this.teamFor(id);
+    if (!t?.leadId || !this.store.get(t.leadId)) return null;
+    // a lead with nobody under it has no team to run
+    if (t.leadId === id && !this.children(id).length) return null;
+    return t.leadId;
   }
 
   private teamOf(id: string): SessionMeta[] {
@@ -105,7 +234,7 @@ export class SessionManager {
     const team = this.teamOf(fromId).filter((m) => m.id !== fromId);
     const t = target.trim().toLowerCase();
     const hit = team.find((m) => m.id === target) ?? team.find((m) => m.title.toLowerCase() === t)
-      ?? team.find((m) => m.title.toLowerCase().includes(t) || (m.role ?? '').toLowerCase().includes(t));
+      ?? team.find((m) => m.title.toLowerCase().includes(t) || (this.ref(m.id)?.role ?? '').toLowerCase().includes(t));
     if (!hit) throw new Error(`'${target}'라는 팀원이 없습니다. 팀원: ${team.map((m) => m.title).join(', ') || '없음'}`);
     return hit;
   }
@@ -140,12 +269,21 @@ export class SessionManager {
       self: () => {
         const me = self();
         const lead = this.leadIdOf(id);
-        if (!me || !lead) return null;
-        return { name: me.title, isLead: lead === id, role: me.role, task: me.task, leadName: this.store.get(lead)?.title };
+        const t = this.teamFor(id);
+        if (!me || !lead || !t) return null;
+        const r = this.ref(id);
+        return {
+          name: me.title, isLead: lead === id, role: r?.role, task: lead === id ? t.goal : r?.task,
+          leadName: this.store.get(lead)?.title, teamName: t.name, goal: t.goal,
+        };
       },
-      members: () => this.teamOf(id).map((m): TeamMember => ({
-        id: m.id, name: m.title, agent: m.agent, isLead: !m.parentId, role: m.role, task: m.task, state: m.state, pending: m.pending,
-      })),
+      members: () => {
+        const lead = this.leadIdOf(id);
+        return this.teamOf(id).map((m): TeamMember => {
+          const r = this.ref(m.id);
+          return { id: m.id, name: m.title, agent: m.agent, isLead: m.id === lead, role: r?.role, task: r?.task, state: m.state, pending: m.pending };
+        });
+      },
       lastReply: (target) => this.lastReply(this.findMember(id, target).id),
       delegate: async (target, message, wait) => {
         const me = self()!;
@@ -207,32 +345,97 @@ export class SessionManager {
     for (const id of new Set(ids)) if (id) this.runtimes.get(id)?.teamChanged?.();
   }
 
-  setTeam(id: string, p: { parentId?: string | null; role?: string; task?: string }) {
-    const me = this.store.get(id);
-    if (!me) throw new Error('no such session');
-    const touched = [id, me.parentId, ...this.children(id).map((c) => c.id)];
-    const patch: Partial<SessionMeta> = {};
-    if (p.parentId !== undefined) {
-      if (p.parentId) {
-        const lead = this.store.get(p.parentId);
-        if (!lead) throw new Error('리더 세션이 없습니다');
-        if (p.parentId === id) throw new Error('자기 자신을 리더로 정할 수 없습니다');
-        if (lead.parentId) throw new Error('서브에이전트 아래에는 다시 서브에이전트를 둘 수 없습니다');
-        if (this.children(id).length) throw new Error('이미 서브에이전트가 있는 세션은 다른 팀에 들어갈 수 없습니다');
-        patch.parentId = p.parentId;
-        touched.push(p.parentId, ...this.children(p.parentId).map((c) => c.id));
-      } else {
-        patch.parentId = undefined;
-        this.reportTo.delete(id);
-      }
-    }
-    if (typeof p.role === 'string') patch.role = p.role.trim().slice(0, 60) || undefined;
-    if (typeof p.task === 'string') patch.task = p.task.trim().slice(0, 4000) || undefined;
-    this.update(id, patch);
-    this.notifyTeamChange(touched);
+  private putTeam(t: Team, touched: Iterable<string | null | undefined> = []) {
+    t.updatedAt = Date.now();
+    this.store.putTeam(t);
+    this.broadcast({ t: 'team', team: t });
+    this.notifyTeamChange([t.leadId ?? undefined, ...t.members.map((m) => m.sessionId), ...[...touched].map((x) => x ?? undefined)]);
   }
 
-  private emit(id: string, body: EventBody) {
+  private assertFree(sessionId: string, teamId: string) {
+    if (!this.store.get(sessionId)) throw new Error('세션이 없습니다');
+    const other = this.teamFor(sessionId);
+    if (other && other.id !== teamId) throw new Error(`이미 다른 팀('${other.name}')에 속한 세션입니다. 그 팀에서 먼저 빼 주세요.`);
+  }
+
+  createTeam(p: { name?: string; goal?: string; leadId?: string | null }): Team {
+    const now = Date.now();
+    const t: Team = {
+      id: randomUUID(), name: (p.name ?? '').trim().slice(0, 80) || '새 팀', goal: p.goal?.trim().slice(0, 4000) || undefined,
+      leadId: null, members: [], createdAt: now, updatedAt: now,
+    };
+    if (p.leadId) { this.assertFree(p.leadId, t.id); t.leadId = p.leadId; }
+    this.putTeam(t);
+    return t;
+  }
+
+  updateTeam(teamId: string, p: { name?: string; goal?: string; leadId?: string | null }): Team {
+    const t = this.store.team(teamId);
+    if (!t) throw new Error('팀이 없습니다');
+    const touched: (string | null)[] = [];
+    if (typeof p.name === 'string' && p.name.trim()) t.name = p.name.trim().slice(0, 80);
+    if (typeof p.goal === 'string') t.goal = p.goal.trim().slice(0, 4000) || undefined;
+    if (p.leadId !== undefined && p.leadId !== t.leadId) {
+      touched.push(t.leadId);
+      if (p.leadId) {
+        this.assertFree(p.leadId, t.id);
+        // a sub-agent promoted to lead stops being a sub-agent; the old lead steps down to the canvas edge
+        t.members = t.members.filter((m) => m.sessionId !== p.leadId);
+      }
+      t.leadId = p.leadId || null;
+    }
+    this.putTeam(t, touched);
+    return t;
+  }
+
+  removeTeam(teamId: string) {
+    const t = this.store.team(teamId);
+    if (!t) return;
+    const ids = [t.leadId ?? undefined, ...t.members.map((m) => m.sessionId)];
+    for (const m of t.members) this.reportTo.delete(m.sessionId);
+    this.store.removeTeam(teamId);
+    this.broadcast({ t: 'team_removed', teamId });
+    this.notifyTeamChange(ids);
+  }
+
+  /** add a sub-agent, or change its role/task when it is already one */
+  setMember(teamId: string, sessionId: string, p: { role?: string; task?: string; start?: boolean }) {
+    const t = this.store.team(teamId);
+    if (!t) throw new Error('팀이 없습니다');
+    if (t.leadId === sessionId) throw new Error('메인 에이전트는 서브에이전트가 될 수 없습니다');
+    this.assertFree(sessionId, teamId);
+    let ref = t.members.find((m) => m.sessionId === sessionId);
+    if (!ref) { ref = { sessionId }; t.members.push(ref); }
+    if (typeof p.role === 'string') ref.role = p.role.trim().slice(0, 60) || undefined;
+    if (typeof p.task === 'string') ref.task = p.task.trim().slice(0, 4000) || undefined;
+    this.putTeam(t);
+    if (p.start && ref.task) this.startTask(t, sessionId);
+    return t;
+  }
+
+  removeMember(teamId: string, sessionId: string) {
+    const t = this.store.team(teamId);
+    if (!t) throw new Error('팀이 없습니다');
+    t.members = t.members.filter((m) => m.sessionId !== sessionId);
+    this.reportTo.delete(sessionId);
+    this.putTeam(t, [sessionId]);
+    return t;
+  }
+
+  /** hand a sub-agent its task as its next message */
+  private startTask(t: Team, sessionId: string) {
+    const me = this.store.get(sessionId);
+    const ref = t.members.find((m) => m.sessionId === sessionId);
+    if (!me || !ref?.task) return;
+    const lead = t.leadId ? this.store.get(t.leadId) : undefined;
+    const text = `[AgentDeck 팀] 당신은 '${t.name}' 팀${lead ? `(메인 에이전트 '${lead.title}')` : ''}의 서브에이전트 '${me.title}'입니다.`
+      + (ref.role ? ` 역할: ${ref.role}.` : '') + `\n\n${ref.task}`;
+    if (lead) this.reportTo.set(sessionId, lead.id);
+    this.send(sessionId, text, [], lead ? { id: lead.id, name: lead.title } : undefined).catch((e) =>
+      this.emit(sessionId, { kind: 'info', level: 'error', text: `시작하지 못했습니다: ${e?.message ?? e}` }));
+  }
+
+  private emit(id: string, body: EventBody, external = false) {
     const meta = this.store.get(id);
     if (!meta) return;
     const live = this.live.get(id) ?? new Map<string, EventBody>();
@@ -255,7 +458,9 @@ export class SessionManager {
     this.broadcast({ t: 'event', sessionId: id, event: ev }, id);
 
     const patch: Partial<SessionMeta> = { updatedAt: Date.now() };
-    if (body.kind === 'permission_request') {
+    if (external) {
+      // imported from a transcript: no notifications, no team hand-offs
+    } else if (body.kind === 'permission_request') {
       patch.pending = (meta.pending ?? 0) + 1;
       const what = body.type === 'question' ? '질문에 답해 주세요' : body.type === 'plan' ? '계획 승인을 기다립니다' : `${body.title}${body.detail ? '\n' + body.detail.slice(0, 120) : ''}`;
       this.notifier.notify(meta, `${meta.agent === 'claude' ? 'Claude' : 'Codex'} · ${meta.title}`, what);
@@ -271,7 +476,9 @@ export class SessionManager {
     }
     this.update(id, patch);
 
-    if (body.kind === 'turn_end') {
+    if (body.kind === 'turn_end' && !external) {
+      this.markOwn(id, 3000);
+      if (this.reloadAfterTurn.delete(id)) setTimeout(() => this.reloadNow(id), 0);
       const waiters = this.turnWaiters.get(id);
       this.turnWaiters.delete(id);
       waiters?.forEach((f) => f());
@@ -294,8 +501,8 @@ export class SessionManager {
     const driver = this.drivers[req.agent];
     if (!driver) throw new Error(`unknown agent ${req.agent}`);
     if (!existsSync(req.cwd) || !statSync(req.cwd).isDirectory()) throw new Error(`폴더가 없습니다: ${req.cwd}`);
-    const lead = req.parentId ? this.store.get(req.parentId) : undefined;
-    if (req.parentId && (!lead || lead.parentId)) throw new Error('리더로 지정할 수 없는 세션입니다');
+    const team = req.teamId ? this.store.team(req.teamId) : undefined;
+    if (req.teamId && !team) throw new Error('팀이 없습니다');
     const info = await driver.info();
     const now = Date.now();
     const meta: SessionMeta = {
@@ -311,9 +518,6 @@ export class SessionManager {
       updatedAt: now,
       pending: 0,
       gitBranch: await gitBranch(req.cwd),
-      parentId: lead?.id,
-      role: req.role?.trim().slice(0, 60) || undefined,
-      task: req.task?.trim().slice(0, 4000) || undefined,
     };
     this.store.put(meta);
     this.broadcast({ t: 'session', session: meta });
@@ -326,13 +530,10 @@ export class SessionManager {
         this.store.append(meta.id, { kind: 'info', level: 'warn', text: `이전 기록을 불러오지 못했습니다: ${e?.message ?? e}` });
       }
     }
-    if (lead) this.notifyTeamChange([lead.id, ...this.children(lead.id).map((c) => c.id)]);
+    this.resetSync(meta.id);
     // a sub-agent created with a task starts on it right away
-    let prompt = req.prompt;
-    if (!prompt && lead && meta.task && req.start !== false) {
-      prompt = `[AgentDeck 팀] 당신은 '${lead.title}' 팀의 서브에이전트 '${meta.title}'입니다.`
-        + (meta.role ? ` 역할: ${meta.role}.` : '') + `\n\n${meta.task}`;
-    }
+    if (team) this.setMember(team.id, meta.id, { role: req.role, task: req.task, start: !req.prompt && req.start !== false });
+    const prompt = req.prompt;
     if (prompt || req.images?.length) {
       // do not wait for the turn: a turn can sit on an approval for hours
       this.send(meta.id, prompt ?? '', req.images ?? []).catch((e) =>
@@ -350,6 +551,7 @@ export class SessionManager {
     // the user talking to a sub-agent directly cancels a pending automatic report
     if (!from) this.reportTo.delete(id);
     if (meta.archived) this.update(id, { archived: false });
+    this.markOwn(id);
     const rt = this.runtime(id);
     rt.send(text, images).catch((e) => {
       this.emit(id, { kind: 'info', level: 'error', text: `전송 실패: ${e?.message ?? e}` });
@@ -397,15 +599,61 @@ export class SessionManager {
   }
 
   remove(id: string) {
-    const kids = this.children(id);
-    for (const c of kids) this.update(c.id, { parentId: undefined });
-    this.notifyTeamChange(kids.map((c) => c.id));
+    const t = this.teamFor(id);
+    if (t) {
+      if (t.leadId === id) this.updateTeam(t.id, { leadId: null });
+      else this.removeMember(t.id, id);
+    }
+    this.stopSync(id);
     this.closeRuntime(id);
     this.store.remove(id);
     this.broadcast({ t: 'session_removed', sessionId: id });
   }
 
+  /** rebuild the timeline from the agent's own record (e.g. to pick up what happened in a terminal before syncing existed) */
+  async reloadHistory(id: string) {
+    const m = this.store.get(id);
+    if (!m) throw new Error('no such session');
+    if (!m.agentSessionId) throw new Error('아직 에이전트 기록이 없습니다');
+    if (m.state === 'running' || m.state === 'waiting' || m.state === 'starting') throw new Error('작업 중에는 다시 불러올 수 없습니다');
+    const d = this.drivers[m.agent];
+    const hist = await d.loadHistory(m.agentSessionId, m.cwd);
+    this.closeRuntime(id);
+    this.store.resetEvents(id);
+    for (const b of hist) this.store.append(id, b);
+    this.store.append(id, { kind: 'info', text: `${m.agent === 'claude' ? 'Claude' : 'Codex'} 원본 기록에서 대화를 다시 불러왔습니다.` });
+    const cur = d.readTranscript ? await d.readTranscript(m.agentSessionId, m.cwd).catch(() => null) : null;
+    this.update(id, { syncCursor: cur?.cursor ?? m.syncCursor, updatedAt: Date.now() });
+    this.resetSync(id);
+    this.broadcast({ t: 'history', sessionId: id, events: this.store.events(id), live: [], reset: true }, id);
+  }
+
+  // ---------------- new CLI versions ----------------
+
+  /** restart agent processes of this kind so they run the new binary: idle ones now, busy ones after their turn */
+  reloadAgent(kind: AgentKind) {
+    for (const [id] of this.runtimes) {
+      const m = this.store.get(id);
+      if (!m || m.agent !== kind) continue;
+      if (m.state === 'running' || m.state === 'waiting' || m.state === 'starting') this.reloadAfterTurn.add(id);
+      else this.closeRuntime(id);
+    }
+    this.maybeRestartDriver(kind);
+  }
+
+  private reloadNow(id: string) {
+    const m = this.store.get(id);
+    this.closeRuntime(id);
+    if (m) this.maybeRestartDriver(m.agent);
+  }
+
+  private maybeRestartDriver(kind: AgentKind) {
+    const busy = [...this.reloadAfterTurn].some((id) => this.store.get(id)?.agent === kind);
+    if (!busy) this.drivers[kind].restart?.();
+  }
+
   shutdown() {
+    clearInterval(this.syncTimer);
     for (const [id] of this.runtimes) this.closeRuntime(id);
     this.store.flush();
   }

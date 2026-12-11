@@ -1,11 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import clsx from 'clsx';
-import { ArrowLeft, ArrowDown, GitCompare, MoreHorizontal, Pencil, Archive, ArchiveRestore, Trash2, TerminalSquare, GitBranch, Network, MessageSquare } from 'lucide-react';
-import { useStore, actions, toast } from '../store';
+import { ArrowLeft, ArrowDown, GitCompare, MoreHorizontal, Pencil, Archive, ArchiveRestore, Trash2, TerminalSquare, GitBranch, Network, Crown, History } from 'lucide-react';
+import { useStore, actions, toast, teamOf, goTeam } from '../store';
 import { Timeline } from './Timeline';
 import { Composer } from './Composer';
 import { SidePanel } from './SidePanel';
-import { TeamView } from './TeamView';
 import { AgentMark, agentLabel, basename, useDismiss, StatusDot, stateText, shortPath } from './ui';
 
 export function SessionView({ id, onBack }: { id: string; onBack: () => void }) {
@@ -13,11 +12,10 @@ export function SessionView({ id, onBack }: { id: string; onBack: () => void }) 
   const data = useStore((s) => s.data[id]);
   const info = useStore((s) => s.agents.find((a) => a.agent === session?.agent));
   const home = useStore((s) => s.home);
-  const lead = useStore((s) => { const me = s.sessions[id]; return me?.parentId ? s.sessions[me.parentId] ?? me : me; });
-  const leadInfo = useStore((s) => s.agents.find((a) => a.agent === lead?.agent));
-  const teamSize = useStore((s) => (lead ? Object.values(s.sessions).filter((x) => x.parentId === lead.id && !x.archived).length : 0));
-  const [view, setView] = useState<'chat' | 'team'>(() => (sessionStorage.getItem(`view:${id}`) as 'team') ?? 'chat');
-  useEffect(() => { sessionStorage.setItem(`view:${id}`, view); }, [id, view]);
+  const teams = useStore((s) => s.teams);
+  const t = teamOf(teams, id);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { const x = setInterval(() => setNow(Date.now()), 5000); return () => clearInterval(x); }, []);
   const [panel, setPanel] = useState(() => window.innerWidth >= 1280 && localStorage.getItem('panel') === '1');
   const [menu, setMenu] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -84,17 +82,13 @@ export function SessionView({ id, onBack }: { id: string; onBack: () => void }) 
                 {Math.round((session.usage.contextTokens / session.usage.contextWindow) * 100)}% ctx
               </div>
             ) : null}
-            <div className="flex rounded-[10px] border border-line bg-surface p-0.5">
-              <button onClick={() => setView('chat')} title="대화"
-                className={clsx('flex h-7 items-center gap-1.5 rounded-[8px] px-2 text-[12.5px] font-medium', view === 'chat' ? 'bg-tint text-fg' : 'text-faint hover:text-fg')}>
-                <MessageSquare size={14} /><span className="max-sm:hidden">대화</span>
+            {t && (
+              <button onClick={() => goTeam(t.team.id)} title={`${t.team.name} 팀 페이지 열기`}
+                className="flex h-8 max-w-[180px] items-center gap-1.5 rounded-[9px] border border-line bg-surface px-2 text-[12.5px] font-medium text-muted hover:bg-tint hover:text-fg">
+                {t.lead ? <Crown size={13} className="shrink-0" /> : <Network size={13} className="shrink-0" />}
+                <span className="truncate max-sm:hidden">{t.team.name}{t.lead ? ' · 메인' : t.role ? ` · ${t.role}` : ''}</span>
               </button>
-              <button onClick={() => setView('team')} title="팀"
-                className={clsx('flex h-7 items-center gap-1.5 rounded-[8px] px-2 text-[12.5px] font-medium', view === 'team' ? 'bg-tint text-fg' : 'text-faint hover:text-fg')}>
-                <Network size={14} /><span className="max-sm:hidden">팀</span>
-                {teamSize > 0 && <span className="rounded-full bg-ink px-1.5 text-[10.5px] leading-[16px] text-ink-fg">{teamSize + 1}</span>}
-              </button>
-            </div>
+            )}
             <button onClick={() => setPanel((p) => !p)} title="변경사항 / 파일"
               className={clsx('grid size-9 place-items-center rounded-[9px] hover:bg-tint', panel ? 'bg-tint text-fg' : 'text-muted')}>
               <GitCompare size={17} />
@@ -108,6 +102,14 @@ export function SessionView({ id, onBack }: { id: string; onBack: () => void }) 
                     <MenuItem icon={<TerminalSquare size={15} />} onClick={() => { navigator.clipboard?.writeText(resumeCmd); toast('터미널에서 이어가는 명령을 복사했습니다'); setMenu(false); }}>
                       터미널에서 이어가기 (명령 복사)
                     </MenuItem>
+                  )}
+                  {session.agentSessionId && (
+                    <MenuItem icon={<History size={15} />} onClick={() => {
+                      setMenu(false);
+                      if (confirm('Claude/Codex 원본 기록에서 대화를 다시 불러올까요? 터미널에서 이어간 내용까지 모두 반영됩니다.')) {
+                        actions.reload(id).then(() => toast('원본 기록에서 다시 불러왔습니다')).catch((e) => toast(e.message, 'error'));
+                      }
+                    }}>원본 기록에서 다시 불러오기</MenuItem>
                   )}
                   <MenuItem icon={session.archived ? <ArchiveRestore size={15} /> : <Archive size={15} />}
                     onClick={() => { actions.archive(id, !session.archived); setMenu(false); if (!session.archived) onBack(); }}>
@@ -127,18 +129,6 @@ export function SessionView({ id, onBack }: { id: string; onBack: () => void }) 
           </div>
         </header>
 
-        {view === 'team' && lead ? (
-          <>
-            <div className="min-h-0 flex-1"><TeamView lead={lead} current={id} /></div>
-            <div className="pb-safe border-t border-line bg-bg">
-              <div className="mx-auto max-w-[860px] truncate px-5 pt-2.5 text-[12px] text-faint">
-                <span className="mr-1 inline-block align-[-1px]"><AgentMark agent={lead.agent} size={12} /></span>
-                리더 <b className="font-semibold text-muted">{lead.title}</b>에게 지시<span className="max-sm:hidden"> · {lead.agent === 'claude' ? '리더가 팀원에게 일을 나눠 맡깁니다' : 'Codex 리더는 자동 위임을 못 하니, 각 카드의 "지시"로 직접 맡기세요'}</span>
-              </div>
-              <Composer session={lead} info={leadInfo} />
-            </div>
-          </>
-        ) : (<>
         {/* timeline */}
         <div ref={scroller} className="relative min-h-0 flex-1 overflow-y-auto"
           onScroll={(e) => {
@@ -162,10 +152,17 @@ export function SessionView({ id, onBack }: { id: string; onBack: () => void }) 
             </button>
           </div>
         )}
+        {session.externalAt && now - session.externalAt < 60_000 && (
+          <div className="mx-auto w-full max-w-[860px] px-4 sm:px-8">
+            <div className="flex items-center gap-2 rounded-[10px] bg-warn-soft px-3 py-2 text-[12.5px] text-warn">
+              <TerminalSquare size={14} className="shrink-0" />
+              방금 터미널 등 AgentDeck 밖에서 이 대화가 진행됐습니다. 그쪽 작업이 끝난 뒤에 보내야 내용이 엇갈리지 않습니다.
+            </div>
+          </div>
+        )}
         <div className="pb-safe">
           <Composer session={session} info={info} />
         </div>
-        </>)}
       </div>
       {panel && (
         <div className="h-full w-full border-l border-line lg:w-[min(46%,720px)] lg:shrink-0">

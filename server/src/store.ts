@@ -1,15 +1,19 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import type { EventBody, SessionMeta, TimelineEvent } from '../../shared/types.js';
+import { randomUUID } from 'node:crypto';
+import type { EventBody, SessionMeta, Team, TimelineEvent } from '../../shared/types.js';
 
 /**
  * Plain-file persistence:
  *   sessions.json          – metadata for every session
+ *   teams.json             – teams (a lead and its sub-agents)
  *   events/<id>.jsonl      – append-only timeline per session
  * No database, so the data stays readable and easy to back up.
  */
 export class Store {
   private sessions = new Map<string, SessionMeta>();
+  private teams = new Map<string, Team>();
+  private teamsFile: string;
   private seqs = new Map<string, number>();
   private cache = new Map<string, TimelineEvent[]>();
   private saveTimer: NodeJS.Timeout | null = null;
@@ -19,6 +23,7 @@ export class Store {
   constructor(private dir: string) {
     this.eventsDir = join(dir, 'events');
     this.sessionsFile = join(dir, 'sessions.json');
+    this.teamsFile = join(dir, 'teams.json');
     mkdirSync(this.eventsDir, { recursive: true });
     if (existsSync(this.sessionsFile)) {
       try {
@@ -28,6 +33,51 @@ export class Store {
         console.error('[store] could not read sessions.json:', e);
       }
     }
+    if (existsSync(this.teamsFile)) {
+      try {
+        for (const t of JSON.parse(readFileSync(this.teamsFile, 'utf8')) as Team[]) this.teams.set(t.id, t);
+      } catch (e) {
+        console.error('[store] could not read teams.json:', e);
+      }
+    } else {
+      this.migrateTeams();
+    }
+  }
+
+  /** before teams had their own page, a sub-agent pointed at its lead with parentId */
+  private migrateTeams() {
+    const legacy = [...this.sessions.values()] as Array<SessionMeta & { parentId?: string; role?: string; task?: string }>;
+    const leads = new Map<string, Team>();
+    for (const s of legacy) {
+      if (!s.parentId || !this.sessions.has(s.parentId)) continue;
+      const lead = this.sessions.get(s.parentId)! as SessionMeta & { task?: string };
+      let t = leads.get(lead.id);
+      if (!t) {
+        const now = Date.now();
+        t = { id: randomUUID(), name: `${lead.title} 팀`, goal: lead.task, leadId: lead.id, members: [], createdAt: now, updatedAt: now };
+        leads.set(lead.id, t);
+      }
+      t.members.push({ sessionId: s.id, role: s.role, task: s.task });
+    }
+    for (const s of legacy) { delete s.parentId; delete s.role; delete s.task; }
+    for (const t of leads.values()) this.teams.set(t.id, t);
+    this.flush();
+  }
+
+  teamList(): Team[] {
+    return [...this.teams.values()].sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  team(id: string) { return this.teams.get(id); }
+
+  putTeam(t: Team) {
+    this.teams.set(t.id, t);
+    this.scheduleSave();
+  }
+
+  removeTeam(id: string) {
+    this.teams.delete(id);
+    this.scheduleSave();
   }
 
   list(): SessionMeta[] {
@@ -60,6 +110,9 @@ export class Store {
     const tmp = this.sessionsFile + '.tmp';
     writeFileSync(tmp, JSON.stringify(this.list(), null, 1), { mode: 0o600 });
     renameSync(tmp, this.sessionsFile);
+    const ttmp = this.teamsFile + '.tmp';
+    writeFileSync(ttmp, JSON.stringify(this.teamList(), null, 1), { mode: 0o600 });
+    renameSync(ttmp, this.teamsFile);
   }
 
   events(id: string): TimelineEvent[] {
@@ -76,6 +129,13 @@ export class Store {
     this.cache.set(id, ev);
     this.seqs.set(id, ev.length ? ev[ev.length - 1].seq : 0);
     return ev;
+  }
+
+  /** drop the timeline (seq numbers keep counting up, so clients never see an old number again) */
+  resetEvents(id: string) {
+    this.events(id);
+    this.cache.set(id, []);
+    rmSync(join(this.eventsDir, `${id}.jsonl`), { force: true });
   }
 
   append(id: string, body: EventBody): TimelineEvent {

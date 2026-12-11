@@ -1,7 +1,7 @@
 // Development-only scripted agent (AGENTDECK_FAKE_AGENTS=1). Lets the UI be exercised
 // end to end without API access: streaming text, tools, approvals, questions, plans, diffs.
 import { randomUUID } from 'node:crypto';
-import type { AgentInfo, AgentKind, EventBody, ExistingSession, SessionMeta } from '../../../shared/types.js';
+import type { AgentUsage, AgentInfo, AgentKind, EventBody, ExistingSession, SessionMeta } from '../../../shared/types.js';
 import type { AgentDriver, AgentRuntime, AgentSink, Attachment, PermissionAnswer } from './base.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -187,6 +187,24 @@ export class FakeDriver implements AgentDriver {
   }
   async loadHistory(): Promise<EventBody[]> {
     return [{ kind: 'user_message', text: '이전 대화 예시' }, { kind: 'assistant_message', itemId: 'h1', text: '이전에 이렇게 답했습니다.' }];
+  }
+  // following transcripts works on the real files, so it can be tried with fake agents too
+  transcriptPath(id: string, cwd: string) { return this.real.transcriptPath?.(id, cwd) ?? Promise.resolve(null); }
+  readTranscript(id: string, cwd: string, cursor?: string) {
+    return this.real.readTranscript?.(id, cwd, cursor) ?? Promise.resolve({ events: [], cursor: cursor ?? '0' });
+  }
+  async usage(): Promise<AgentUsage> {
+    const h = 3600_000;
+    return this.kind === 'claude'
+      ? { agent: 'claude', plan: 'max', updatedAt: Date.now(), windows: [
+        { label: '5시간', usedPercent: 37, resetsAt: Date.now() + 2.3 * h },
+        { label: '주간', usedPercent: 64, resetsAt: Date.now() + 3.4 * 24 * h },
+        { label: '주간 · Opus', usedPercent: 81, resetsAt: Date.now() + 3.4 * 24 * h },
+      ] }
+      : { agent: 'codex', plan: 'pro', updatedAt: Date.now(), windows: [
+        { label: '5시간', usedPercent: 12, resetsAt: Date.now() + 4.1 * h },
+        { label: '주간', usedPercent: 93, resetsAt: Date.now() + 1.2 * 24 * h },
+      ] };
   }
   shutdown() { this.real.shutdown(); }
 }

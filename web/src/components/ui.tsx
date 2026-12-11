@@ -44,6 +44,7 @@ export function stateText(s: SessionMeta) {
   if (s.pending > 0 || s.state === 'waiting') return '응답 필요';
   if (s.state === 'running' || s.state === 'starting') return '작업 중';
   if (s.state === 'error') return '오류';
+  if (s.externalAt && Date.now() - s.externalAt < 30_000) return '터미널에서 진행 중';
   return s.unread ? '새 결과' : '대기';
 }
 
@@ -133,7 +134,7 @@ export function Modal({ open, onClose, children, title, wide }: { open: boolean;
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/35 backdrop-blur-[2px]" onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()}
+      <div onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={title}
         className={clsx('rise w-full max-h-[92dvh] overflow-y-auto rounded-t-[18px] sm:rounded-card border border-line bg-surface shadow-card pb-safe',
           wide ? 'sm:max-w-[760px]' : 'sm:max-w-[520px]')}>
         {title && <div className="sticky top-0 z-10 bg-surface border-b border-line px-5 py-3.5 font-semibold">{title}</div>}

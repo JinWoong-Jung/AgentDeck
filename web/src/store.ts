@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type {
-  AgentInfo, ClientMsg, EventBody, PermissionChoice, ServerMsg, SessionMeta, TimelineEvent,
+  AgentInfo, AgentUsage, ClientMsg, EventBody, PermissionChoice, ServerMsg, SessionMeta, Team, TimelineEvent,
 } from '../../shared/types';
 
 export type LiveEvent = EventBody & { ts?: number };
@@ -18,7 +18,9 @@ interface State {
   authed: boolean | null;
   conn: Conn;
   sessions: Record<string, SessionMeta>;
+  teams: Record<string, Team>;
   data: Record<string, SessionData>;
+  usage: AgentUsage[];
   agents: AgentInfo[];
   defaultCwd: string;
   home: string;
@@ -31,7 +33,9 @@ export const useStore = create<State>(() => ({
   authed: null,
   conn: 'connecting',
   sessions: {},
+  teams: {},
   data: {},
+  usage: [],
   agents: [],
   defaultCwd: '~',
   home: '',
@@ -143,9 +147,23 @@ function onServer(msg: ServerMsg) {
     case 'hello': {
       const sessions: Record<string, SessionMeta> = {};
       for (const s of msg.sessions) sessions[s.id] = s;
-      set({ sessions });
+      const teams: Record<string, Team> = {};
+      for (const t of msg.teams ?? []) teams[t.id] = t;
+      set({ sessions, teams });
       break;
     }
+    case 'team':
+      set((s) => ({ teams: { ...s.teams, [msg.team.id]: msg.team } }));
+      break;
+    case 'team_removed':
+      set((s) => {
+        const teams = { ...s.teams }; delete teams[msg.teamId];
+        return { teams };
+      });
+      break;
+    case 'usage':
+      set({ usage: msg.usage });
+      break;
     case 'session':
       desktopNotify(get().sessions[msg.session.id], msg.session);
       set((s) => ({ sessions: { ...s.sessions, [msg.session.id]: msg.session } }));
@@ -158,7 +176,7 @@ function onServer(msg: ServerMsg) {
       break;
     case 'history': {
       set((s) => {
-        const prev = s.data[msg.sessionId];
+        const prev = msg.reset ? undefined : s.data[msg.sessionId];
         const have = new Set(prev?.events.map((e) => e.seq));
         const events = [...(prev?.events ?? []), ...msg.events.filter((e) => !have.has(e.seq))].sort((a, b) => a.seq - b.seq);
         const live: Record<string, LiveEvent> = {};
@@ -265,11 +283,42 @@ export const actions = {
   async rename(id: string, title: string) { await api(`/api/sessions/${id}`, { method: 'PATCH', json: { title } }); },
   async archive(id: string, archived: boolean) { await api(`/api/sessions/${id}`, { method: 'PATCH', json: { archived } }); },
   async remove(id: string) { await api(`/api/sessions/${id}`, { method: 'DELETE' }); },
-  async setTeam(id: string, p: { parentId?: string | null; role?: string; task?: string }) {
-    await api(`/api/sessions/${id}`, { method: 'PATCH', json: p });
-  },
   async forward(from: string, to: string) { await api(`/api/sessions/${from}/forward`, { json: { to } }); },
+  async reload(id: string) { await api(`/api/sessions/${id}/reload`, { json: {} }); },
+  // teams
+  async createTeam(p: { name?: string; goal?: string; leadId?: string | null }) { return api<Team>('/api/teams', { json: p }); },
+  async updateTeam(id: string, p: { name?: string; goal?: string; leadId?: string | null }) { return api<Team>(`/api/teams/${id}`, { method: 'PATCH', json: p }); },
+  async removeTeam(id: string) { await api(`/api/teams/${id}`, { method: 'DELETE' }); },
+  async setMember(teamId: string, sessionId: string, p: { role?: string; task?: string; start?: boolean }) {
+    return api<Team>(`/api/teams/${teamId}/members/${sessionId}`, { method: 'PUT', json: p });
+  },
+  async removeMember(teamId: string, sessionId: string) { return api<Team>(`/api/teams/${teamId}/members/${sessionId}`, { method: 'DELETE' }); },
 };
+
+/** the team a session is in, and whether it leads it */
+export function teamOf(teams: Record<string, Team>, sessionId: string): { team: Team; lead: boolean; role?: string } | null {
+  for (const t of Object.values(teams)) {
+    if (t.leadId === sessionId) return { team: t, lead: true };
+    const m = t.members.find((x) => x.sessionId === sessionId);
+    if (m) return { team: t, lead: false, role: m.role };
+  }
+  return null;
+}
+
+// ---------------- plan usage ----------------
+let usageTimer: number | undefined;
+export async function refreshUsage() {
+  try { set({ usage: await api<AgentUsage[]>('/api/usage') }); } catch { /* keep the last numbers */ }
+}
+export function startUsagePolling() {
+  if (usageTimer) return;
+  refreshUsage();
+  usageTimer = window.setInterval(() => { if (document.visibilityState === 'visible') refreshUsage(); }, 60_000);
+  document.addEventListener('visibilitychange', () => {
+    const last = get().usage[0]?.updatedAt ?? 0;
+    if (document.visibilityState === 'visible' && Date.now() - last > 60_000) refreshUsage();
+  });
+}
 
 export async function uploadImage(file: File | Blob): Promise<string> {
   const r = await fetch('/api/upload', { method: 'POST', body: file, headers: { 'content-type': file.type }, credentials: 'same-origin' });
@@ -316,5 +365,10 @@ export async function disablePush() {
 /** navigate to a session from anywhere (App listens to popstate) */
 export function goSession(id: string) {
   if (location.pathname !== `/s/${id}`) history.pushState(null, '', `/s/${id}`);
+  dispatchEvent(new PopStateEvent('popstate'));
+}
+
+export function goTeam(id: string) {
+  if (location.pathname !== `/t/${id}`) history.pushState(null, '', `/t/${id}`);
   dispatchEvent(new PopStateEvent('popstate'));
 }

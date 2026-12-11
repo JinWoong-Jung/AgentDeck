@@ -1,9 +1,10 @@
 import { useMemo, useState } from 'react';
 import clsx from 'clsx';
-import { Plus, Settings, Archive, Search, WifiOff, Network, CornerDownRight } from 'lucide-react';
-import type { AgentKind, SessionMeta } from '../../../shared/types';
-import { useStore } from '../store';
+import { Plus, Settings, Archive, Search, WifiOff, Network, Crown, Users } from 'lucide-react';
+import type { AgentKind, SessionMeta, Team } from '../../../shared/types';
+import { actions, teamOf, toast, useStore } from '../store';
 import { AgentMark, StatusDot, basename, relTime, stateText } from './ui';
+import { UsagePanel } from './Usage';
 
 export function Logo() {
   return (
@@ -20,8 +21,8 @@ export function Logo() {
 }
 
 function Row({ s, active, onOpen }: { s: SessionMeta; active: boolean; onOpen: (id: string) => void }) {
-  const lead = useStore((st) => (s.parentId ? st.sessions[s.parentId] : undefined));
-  const team = useStore((st) => Object.values(st.sessions).filter((x) => x.parentId === s.id && !x.archived).length);
+  const teams = useStore((st) => st.teams);
+  const t = teamOf(teams, s.id);
   return (
     <button onClick={() => onOpen(s.id)}
       className={clsx('group flex w-full items-start gap-2.5 rounded-ctl px-2.5 py-2 text-left transition-colors',
@@ -33,9 +34,13 @@ function Row({ s, active, onOpen }: { s: SessionMeta; active: boolean; onOpen: (
           <StatusDot s={s} className="size-1.5" />
           <span className={clsx(s.pending ? 'text-warn' : s.state === 'running' && 'text-ok')}>{stateText(s)}</span>
           <span>·</span>
-          {lead ? <span className="flex min-w-0 items-center gap-0.5 truncate" title={`${lead.title} 팀의 서브에이전트`}><CornerDownRight size={11} className="shrink-0" /><span className="truncate">{lead.title}</span></span>
-            : team ? <span className="flex items-center gap-0.5 font-medium text-muted" title="팀 리더"><Network size={11} />팀 {team + 1}</span>
-            : <span className="truncate">{basename(s.cwd)}</span>}
+          {t ? (
+            <span className="flex min-w-0 items-center gap-0.5 truncate font-medium text-muted"
+              title={`${t.team.name} · ${t.lead ? '메인 에이전트' : `서브에이전트${t.role ? ` (${t.role})` : ''}`}`}>
+              {t.lead ? <Crown size={11} className="shrink-0" /> : <Network size={11} className="shrink-0" />}
+              <span className="truncate">{t.team.name}</span>
+            </span>
+          ) : <span className="truncate">{basename(s.cwd)}</span>}
           <span className="ml-auto shrink-0">{relTime(s.updatedAt)}</span>
         </span>
       </span>
@@ -43,10 +48,43 @@ function Row({ s, active, onOpen }: { s: SessionMeta; active: boolean; onOpen: (
   );
 }
 
-export function Sidebar({ currentId, onOpen, onNew, onSettings }: {
-  currentId: string | null; onOpen: (id: string) => void; onNew: () => void; onSettings: () => void;
+function TeamRow({ t, active, onOpen }: { t: Team; active: boolean; onOpen: (id: string) => void }) {
+  const sessions = useStore((s) => s.sessions);
+  const ids = [t.leadId, ...t.members.map((m) => m.sessionId)].filter((x): x is string => !!x && !!sessions[x]);
+  const list = ids.map((i) => sessions[i]);
+  const busy = list.filter((s) => s.state === 'running' || s.state === 'starting').length;
+  const waiting = list.filter((s) => s.pending > 0 || s.state === 'waiting').length;
+  const lead = t.leadId ? sessions[t.leadId] : undefined;
+  return (
+    <button onClick={() => onOpen(t.id)}
+      className={clsx('flex w-full items-center gap-2.5 rounded-ctl px-2.5 py-2 text-left transition-colors', active ? 'bg-surface shadow-soft' : 'hover:bg-tint')}>
+      <span className={clsx('grid size-[22px] shrink-0 place-items-center rounded-[7px]', busy ? 'bg-ok-soft text-ok' : waiting ? 'bg-warn-soft text-warn' : 'bg-tint text-muted')}>
+        <Users size={13} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[13.5px] font-medium">{t.name}</span>
+        <span className="flex items-center gap-1.5 text-[11.5px] text-faint">
+          <span className="truncate">{lead ? lead.title : '메인 에이전트 없음'}</span>
+          <span>·</span><span className="shrink-0">{list.length}명</span>
+          {waiting > 0 && <span className="shrink-0 text-warn">응답 필요 {waiting}</span>}
+          {!waiting && busy > 0 && <span className="shrink-0 text-ok">작업 중 {busy}</span>}
+        </span>
+      </span>
+    </button>
+  );
+}
+
+export function Sidebar({ currentId, currentTeam, onOpen, onOpenTeam, onNew, onSettings }: {
+  currentId: string | null; currentTeam: string | null; onOpen: (id: string) => void; onOpenTeam: (id: string) => void;
+  onNew: () => void; onSettings: () => void;
 }) {
   const sessions = useStore((s) => s.sessions);
+  const teams = useStore((s) => s.teams);
+  const teamList = useMemo(() => Object.values(teams).sort((a, b) => a.createdAt - b.createdAt), [teams]);
+  const newTeam = async () => {
+    try { const t = await actions.createTeam({ name: `팀 ${teamList.length + 1}` }); onOpenTeam(t.id); }
+    catch (e: any) { toast(e.message, 'error'); }
+  };
   const conn = useStore((s) => s.conn);
   const [filter, setFilter] = useState<'all' | AgentKind>('all');
   const [q, setQ] = useState('');
@@ -107,9 +145,22 @@ export function Sidebar({ currentId, onOpen, onNew, onSettings }: {
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
+        <div className="mb-3">
+          <div className="mb-1 flex items-center px-2.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-faint">
+            팀 {teamList.length > 0 && <span className="ml-1 font-normal opacity-70">{teamList.length}</span>}
+            <button onClick={newTeam} title="새 팀 만들기" className="ml-auto grid size-5 place-items-center rounded-[6px] hover:bg-tint hover:text-fg"><Plus size={13} /></button>
+          </div>
+          {teamList.length ? (
+            <div className="space-y-0.5">{teamList.map((t) => <TeamRow key={t.id} t={t} active={t.id === currentTeam} onOpen={onOpenTeam} />)}</div>
+          ) : (
+            <button onClick={newTeam} className="flex w-full items-center gap-2 rounded-ctl border border-dashed border-line-strong px-2.5 py-2 text-left text-[12.5px] text-faint hover:bg-tint hover:text-fg">
+              <Users size={14} /> 팀을 만들어 열린 세션들을 메인·서브로 묶기
+            </button>
+          )}
+        </div>
         <Section title="응답 필요" items={needs} accent="text-warn" />
         <Section title="작업 중" items={active} accent="text-ok" />
-        <Section title="최근" items={recent} />
+        <Section title="세션" items={recent} />
         {!needs.length && !active.length && !recent.length && (
           <div className="px-3 py-10 text-center text-[13px] text-faint">{q ? '검색 결과가 없습니다' : '아직 세션이 없습니다'}</div>
         )}
@@ -122,6 +173,7 @@ export function Sidebar({ currentId, onOpen, onNew, onSettings }: {
           </div>
         )}
       </div>
+      <UsagePanel />
     </div>
   );
 }

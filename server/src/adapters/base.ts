@@ -1,5 +1,5 @@
 import type {
-  AgentInfo, AgentKind, EventBody, ExistingSession, FileDiff, PermissionChoice, SessionMeta, SessionState, ToolKind,
+  AgentInfo, AgentKind, AgentUsage, EventBody, ExistingSession, FileDiff, PermissionChoice, SessionMeta, SessionState, ToolKind, VersionInfo,
 } from '../../../shared/types.js';
 
 /** What an agent runtime reports back to its session. */
@@ -28,6 +28,8 @@ export interface TeamSelf {
   role?: string;
   task?: string;
   leadName?: string;
+  teamName?: string;
+  goal?: string;
 }
 
 export interface TeamApi {
@@ -61,6 +63,8 @@ export interface AgentRuntime {
   close(): void;
   /** the session joined or left a team, or its role changed */
   teamChanged?(): void;
+  /** restart the agent process (now if idle, else after this turn) so it picks up a new binary */
+  reload?(): void;
 }
 
 export interface AgentDriver {
@@ -69,6 +73,20 @@ export interface AgentDriver {
   create(meta: SessionMeta, sink: AgentSink): AgentRuntime;
   listExisting(cwd?: string): Promise<ExistingSession[]>;
   loadHistory(id: string, cwd?: string): Promise<EventBody[]>;
+  /**
+   * Follow a conversation that is also used outside AgentDeck (e.g. the same session in a terminal):
+   * the file to watch, and the events written after `cursor`. Without a cursor, only the current end is returned.
+   */
+  transcriptPath?(id: string, cwd: string): Promise<string | null>;
+  readTranscript?(id: string, cwd: string, cursor?: string): Promise<{ events: EventBody[]; cursor: string }>;
+  /** plan usage: how much of each rate-limit window is used and when it resets */
+  usage?(): Promise<AgentUsage>;
+  /** the CLI version in use and whether it can be updated from here */
+  version?(): Promise<VersionInfo>;
+  /** update the CLI; resolves with the command output */
+  update?(): Promise<string>;
+  /** drop the long-lived agent process so the next use starts the new binary */
+  restart?(): void;
   shutdown(): void;
 }
 

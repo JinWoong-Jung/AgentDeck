@@ -22,7 +22,7 @@ claude.ai/code처럼 세션을 만들고, 진행 상황을 실시간으로 보�
 
 ## 기능
 
-- 세션 목록: **응답 필요 / 작업 중 / 최근** 순으로 정리하고, Claude·Codex별로 거를 수 있습니다.
+- 세션 목록: 열려 있는 세션을 **응답 필요 / 작업 중 / 세션** 순으로 모두 보여 주고, Claude·Codex별로 거를 수 있습니다.
 - 실시간 스트리밍: 답변, 생각(reasoning), 명령 출력, 할 일(plan) 체크리스트
 - 승인 카드: 명령 실행과 파일 수정(diff 미리보기)을 허용하거나 거부합니다. "이 세션 동안 허용", "거부하고 지시하기"도 지원합니다.
 - Claude의 계획 승인(Plan 모드), 에이전트가 묻는 질문에 대한 선택형 답변
@@ -32,27 +32,40 @@ claude.ai/code처럼 세션을 만들고, 진행 상황을 실시간으로 보�
   - Codex: Read only, Auto, Ask, Full access
 - 변경사항 패널: git diff, 변경된 파일 목록, 파일 탐색과 보기
 - **기존 세션 이어받기**: 터미널(tmux)에서 쓰던 Claude/Codex 세션을 불러와 이어서 작업합니다. 반대로 메뉴의 "터미널에서 이어가기"로 `claude --resume …`, `codex resume …` 명령을 복사할 수 있습니다.
+- **터미널과 실시간 동기화**: 같은 세션을 터미널이나 Remote Control에서 이어 쓰면, 그 대화가 몇 초 안에 AgentDeck 화면에도 나타납니다. [아래 참고](#터미널과-같이-쓰기)
+- **사용량**: 왼쪽 아래에 Claude·Codex 요금제 한도(5시간, 주간)의 사용량 또는 남은 양과 초기화까지 남은 시간이 보입니다.
 - 이미지 첨부(붙여넣기, 드래그)
 - 휴대폰 홈 화면 앱(PWA)과 **푸시 알림**(승인 요청, 작업 완료)
-- **팀 지도**: 리더 세션과 서브에이전트(Claude·Codex 섞어서)를 연결하고, 일을 나눠 맡기는 과정을 한 화면에서 봅니다. [아래 참고](#팀-리더와-서브에이전트)
+- **팀 페이지**: 열려 있는 세션들로 팀을 만들어 메인 에이전트와 서브에이전트(Claude·Codex 섞어서)로 묶고, 일을 나눠 맡기는 과정을 한 화면에서 봅니다. [아래 참고](#팀-메인-에이전트와-서브에이전트)
+- **업데이트**: 설정에서 AgentDeck 서버, Claude Code, Codex, Mac 앱을 버튼으로 업데이트합니다. [아래 참고](#업데이트)
 - 라이트/다크 테마
 
-## 팀: 리더와 서브에이전트
+## 팀: 메인 에이전트와 서브에이전트
 
-세션 화면 위의 **팀** 버튼을 누르면 가운데에 팀 지도가 나옵니다. 리더 세션을 가운데 두고 서브에이전트를 연결해 역할을 나눌 수 있습니다.
+왼쪽 목록의 **팀 +** 로 팀을 만들면 팀 페이지가 열립니다. 팀은 세션과 따로 있고, 그 안에서 지금 열려 있는 세션들을 메인 에이전트와 서브에이전트로 묶습니다.
 
 ```
-                 socialgaze-code (Codex) · 코드 작업
+                 socialgaze-code (Codex) · 실험·수치
                         ╲
-socialgaze-ppt ── socialgaze-paper (리더) ── socialgaze-figure
- · PPT 디자인                                   · 그림 작업
+socialgaze-ppt ── socialgaze-paper (메인) ── socialgaze-figure
+ · 발표 자료                                    · 그림
 ```
 
-- **서브에이전트 추가**: Claude 또는 Codex, 이름, 역할, 세부 작업, 폴더를 정하면 새 세션이 만들어지고 바로 작업을 시작합니다. 이미 쓰던 세션은 **기존 세션 연결**로 팀에 넣습니다.
-- **리더가 일을 나눠 맡깁니다**: Claude 리더에게는 `team_status`, `delegate`, `read_result` 도구가 생깁니다. 아래 입력창에 "그림이랑 코드 나눠서 3장 준비해 줘"처럼 지시하면 리더가 서브에이전트에게 일을 보내고, 서브에이전트가 끝내면 결과가 리더에게 자동으로 보고됩니다.
+- **메인 에이전트 지정**: 열린 세션 하나를 골라 팀의 중심에 둡니다. **팀 목표**를 적어 두면 메인 에이전트가 계속 참고합니다.
+- **서브에이전트 추가**: 열린 세션에서 고르거나 새 세션을 만들고, 역할과 세부 작업을 적습니다. "세부 작업을 첫 지시로 바로 보내기"를 켜면 바로 일을 시작하고, 끄면 메인 에이전트가 맡길 때 시작합니다.
+- **메인 에이전트가 일을 나눠 맡깁니다**: Claude 메인 에이전트에게는 `team_status`, `delegate`, `read_result` 도구가 생깁니다. 아래 입력창에 "그림이랑 코드 나눠서 3장 준비해 줘"처럼 지시하면 서브에이전트에게 일을 보내고, 서브에이전트가 끝내면 결과가 자동으로 보고됩니다.
 - **보이는 것**: 일하는 서브에이전트로 가는 선이 흐르고, 일을 넘기거나 보고할 때 점이 선을 따라 움직입니다. 카드마다 지금 하는 일(실행 중인 명령, 승인 대기, 최근 결과)이 보입니다.
-- **조절**: 카드를 끌어 배치를 바꾸고, 카드에서 바로 지시·중단·역할 수정·팀에서 빼기를 할 수 있습니다. "최근 결과를 리더에게 전달"로 결과를 직접 넘길 수도 있습니다.
-- Codex 리더는 아직 자동 위임을 못 합니다. 카드의 "지시"로 직접 맡기세요. 서브에이전트는 Claude, Codex 모두 됩니다.
+- **조절**: 카드를 끌어 배치를 바꾸고, 카드에서 바로 지시·중단·역할 수정·메인으로 지정·팀에서 빼기를 할 수 있습니다.
+- 한 세션은 한 팀에만 들어갑니다. 세션 화면 위의 팀 버튼으로 그 세션의 팀 페이지로 갈 수 있습니다.
+- Codex 메인 에이전트는 아직 자동 위임을 못 합니다. 카드의 "지시"로 직접 맡기세요. 서브에이전트는 Claude, Codex 모두 됩니다.
+
+## 터미널과 같이 쓰기
+
+AgentDeck은 세션마다 Claude(`~/.claude/projects/…/<id>.jsonl`)와 Codex(rollout 파일)의 원본 기록을 지켜봅니다. 같은 세션을 터미널, tmux, Remote Control에서 이어 쓰면 그 대화가 2초 안에 AgentDeck에도 나타나고, 다음에 AgentDeck에서 보내는 메시지는 그 내용까지 이어서 처리합니다.
+
+- 반대 방향은 자동이 아닙니다. 이미 켜져 있는 터미널의 `claude`는 AgentDeck에서 보낸 대화를 모릅니다. 터미널에서 `claude --resume <id>`로 다시 열면 반영됩니다.
+- 양쪽에서 동시에 보내면 대화가 엇갈립니다. 한쪽 작업이 끝난 뒤에 다른 쪽에서 보내세요(밖에서 진행 중이면 입력창 위에 안내가 뜹니다).
+- 동기화 기능이 생기기 전에 놓친 내용은 세션 메뉴의 **원본 기록에서 다시 불러오기**로 가져옵니다.
 
 ## Mac 앱 (Apple Silicon)
 
@@ -95,7 +108,7 @@ cd desktop && npm install && npm run dist
 - (권장) `bubblewrap`: Codex 샌드박스용. `sudo apt install bubblewrap`
 - 서버와 휴대폰·노트북에 [Tailscale](https://tailscale.com)
 
-Claude Agent SDK와 Codex CLI는 `package.json`에 버전을 고정해 함께 설치됩니다. 서버에 이미 설치된 바이너리를 쓰려면 `CLAUDE_BIN`, `CODEX_BIN`을 지정하세요.
+Claude Agent SDK와 Codex CLI는 `package.json`에 버전을 고정해 함께 설치됩니다. 서버에 더 새 `claude`, `codex`가 설치되어 있으면 그것을 씁니다([설정](#설정) 참고).
 
 ### 설치
 
@@ -167,10 +180,22 @@ conda나 pyenv 같은 환경이 필요하면 유닛 파일의 `Environment=PATH=
 | `AGENTDECK_CWD` | `~` | 폴더 선택 창이 처음 여는 위치 |
 | `AGENTDECK_HOME` | `~/.agentdeck` | 데이터 폴더 |
 | `AGENTDECK_TOKEN` | (자동 생성) | 접속 토큰 |
-| `CLAUDE_BIN` | SDK 내장 | 사용할 `claude` 실행 파일 경로 |
-| `CODEX_BIN` | npm 고정 버전 | 사용할 `codex` 실행 파일 경로 |
+| `CLAUDE_BIN` | 자동 | 사용할 `claude` 실행 파일 경로 |
+| `CODEX_BIN` | 자동 | 사용할 `codex` 실행 파일 경로 |
+
+`CLAUDE_BIN`, `CODEX_BIN`을 정하지 않으면 서버에 설치된 `claude`, `codex`를 찾아 씁니다. 단, AgentDeck에 들어 있는 버전보다 새것일 때만 씁니다. 그래서 CLI가 업데이트되면 새 세션부터 바로 새 버전이 쓰입니다.
 
 ## 업데이트
+
+**설정 → 업데이트**에서 버튼으로 합니다.
+
+- **AgentDeck 서버**: `git pull`, `npm install`, `npm run build`를 차례로 실행한 뒤 서버를 다시 시작합니다. 화면(웹 UI)도 서버에서 받아 오므로 브라우저와 Mac 앱 모두 새로고침되며 바로 새 화면이 됩니다. systemd로 띄웠다면 systemd가 다시 켜고, 아니면 새 프로세스가 이어받습니다(로그: `~/.agentdeck/server.log`).
+- **Claude Code**: 서버에 설치한 `claude`면 `claude update`를 실행합니다. 보통은 CLI가 스스로 업데이트하므로 따로 할 일이 없습니다.
+- **Codex**: npm으로 설치한 `codex`면 `npm i -g @openai/codex@latest`를 실행합니다.
+- CLI를 업데이트하면 쉬고 있는 세션은 바로, 작업 중인 세션은 그 턴이 끝난 뒤 새 버전으로 다시 시작합니다. 대화는 이어집니다.
+- **Mac 앱**: 새 릴리스가 나오면 서버 목록 위와 설정에 알림이 뜹니다. "업데이트 후 다시 시작"을 누르면 앱이 새 버전을 받아 바꾼 뒤 다시 켜집니다. 앱이 하는 일은 서버 목록, SSH 터널, 내장 서버뿐이라 자주 바꿀 일은 없습니다.
+
+직접 하려면 다음을 실행합니다.
 
 ```bash
 cd ~/AgentDeck && git pull && npm install && (cd web && npm install) && npm run build
@@ -185,8 +210,9 @@ systemctl --user restart agentdeck
 shared/types.ts           두 에이전트를 하나로 맞춘 이벤트 형식과 WebSocket 프로토콜
 server/src/
   index.ts                HTTP, WebSocket, 인증, 정적 파일
-  sessions.ts             세션 수명주기, 이벤트 저장·브로드캐스트, 알림
-  store.ts                ~/.agentdeck/sessions.json, events/<id>.jsonl
+  sessions.ts             세션 수명주기, 이벤트 저장·브로드캐스트, 알림, 팀, 터미널 동기화
+  store.ts                ~/.agentdeck/sessions.json, teams.json, events/<id>.jsonl
+  bins.ts, updater.ts     claude·codex 실행 파일 고르기, 업데이트
   adapters/claude.ts      Claude Agent SDK → 공통 이벤트
   adapters/codex.ts       codex app-server(JSON-RPC, stdio) → 공통 이벤트
   adapters/fake.ts        개발용 가짜 에이전트 (AGENTDECK_FAKE_AGENTS=1)

@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
@@ -15,8 +16,8 @@ import { FakeDriver } from './adapters/fake.js';
 import type { AgentDriver, Attachment } from './adapters/base.js';
 import { Push } from './push.js';
 import { expandPath, gitStatus, listDir, readText } from './fsapi.js';
+import { Updater } from './updater.js';
 
-const VERSION = '0.1.0';
 const cfg = loadConfig();
 const store = new Store(cfg.dataDir);
 const uploadsDir = join(cfg.dataDir, 'uploads');
@@ -26,11 +27,13 @@ const here = dirname(fileURLToPath(import.meta.url));
 // dist/server/src -> project root; src -> project root
 const root = [resolve(here, '../../../..'), resolve(here, '../..')].find((p) => existsSync(join(p, 'web'))) ?? process.cwd();
 const webDist = join(root, 'web', 'dist');
+const VERSION: string = (() => { try { return JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version; } catch { return '0.0.0'; } })();
 
-const realDrivers: Record<AgentKind, AgentDriver> = {
-  claude: new ClaudeDriver(cfg.claudeBin),
-  codex: new CodexDriver(cfg.codexBin),
-};
+const claudeDriver = new ClaudeDriver(cfg.claudeBin);
+const codexDriver = new CodexDriver(cfg.codexBin);
+// prefer the CLIs installed on this machine when they are at least as new as the bundled ones
+await Promise.all([claudeDriver.refresh(), codexDriver.refresh()]).catch((e) => console.error('[bins]', e?.message ?? e));
+const realDrivers: Record<AgentKind, AgentDriver> = { claude: claudeDriver, codex: codexDriver };
 const drivers: Record<AgentKind, AgentDriver> = process.env.AGENTDECK_FAKE_AGENTS === '1'
   ? { claude: new FakeDriver('claude', realDrivers.claude), codex: new FakeDriver('codex', realDrivers.codex) }
   : realDrivers;
@@ -62,6 +65,7 @@ function resolveUpload(id: string): Attachment | undefined {
 const push = new Push(cfg);
 push.isWatched = (sid) => [...clients].some((c) => c.visible && c.focus === sid);
 const sessions = new SessionManager(store, drivers, broadcast, push, resolveUpload);
+const updater = new Updater(root, realDrivers, (k) => sessions.reloadAgent(k), () => restartSelf());
 
 // ---------------- auth ----------------
 const tokenHash = createHash('sha256').update(cfg.token).digest('hex');
@@ -187,9 +191,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   if (sm) {
     if (!sessions.get(sm[1])) return json(res, 404, { error: 'not found' });
     if (method === 'PATCH') {
-      const b = await readJson<any>(req);
-      sessions.patch(sm[1], b);
-      if ('parentId' in b || 'role' in b || 'task' in b) sessions.setTeam(sm[1], { parentId: b.parentId, role: b.role, task: b.task });
+      sessions.patch(sm[1], await readJson<any>(req));
       return json(res, 200, sessions.get(sm[1]));
     }
     if (method === 'DELETE') { sessions.remove(sm[1]); return json(res, 200, { ok: true }); }
@@ -199,6 +201,44 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   if (fm && method === 'POST') {
     const b = await readJson<{ to: string }>(req);
     await sessions.forward(fm[1], b.to);
+    return json(res, 200, { ok: true });
+  }
+
+  const rm = p.match(/^\/api\/sessions\/([\w-]+)\/reload$/);
+  if (rm && method === 'POST') {
+    await sessions.reloadHistory(rm[1]);
+    return json(res, 200, { ok: true });
+  }
+
+  // ---- teams ----
+  if (p === '/api/teams' && method === 'GET') return json(res, 200, sessions.teams());
+  if (p === '/api/teams' && method === 'POST') return json(res, 200, sessions.createTeam(await readJson(req)));
+  const tm = p.match(/^\/api\/teams\/([\w-]+)$/);
+  if (tm) {
+    if (method === 'PATCH') return json(res, 200, sessions.updateTeam(tm[1], await readJson(req)));
+    if (method === 'DELETE') { sessions.removeTeam(tm[1]); return json(res, 200, { ok: true }); }
+  }
+  const tmm = p.match(/^\/api\/teams\/([\w-]+)\/members\/([\w-]+)$/);
+  if (tmm) {
+    if (method === 'PUT') return json(res, 200, sessions.setMember(tmm[1], tmm[2], await readJson(req)));
+    if (method === 'DELETE') return json(res, 200, sessions.removeMember(tmm[1], tmm[2]));
+  }
+
+  // ---- plan usage ----
+  if (p === '/api/usage') {
+    const list = await Promise.all(Object.values(drivers).map((d) => d.usage?.().catch((e: any) => ({
+      agent: d.kind, windows: [], error: String(e?.message ?? e), updatedAt: Date.now(),
+    }))));
+    return json(res, 200, list.filter(Boolean));
+  }
+
+  // ---- updates ----
+  if (p === '/api/update' && method === 'GET') return json(res, 200, await updater.status(url.searchParams.get('refresh') === '1'));
+  if (p === '/api/update' && method === 'POST') {
+    const b = await readJson<{ target: 'agentdeck' | AgentKind }>(req);
+    if (!['agentdeck', 'claude', 'codex'].includes(b.target)) return json(res, 400, { error: 'target?' });
+    // runs in the background; the client polls GET /api/update for the log
+    updater.update(b.target).catch(() => {});
     return json(res, 200, { ok: true });
   }
 
@@ -273,7 +313,7 @@ server.on('upgrade', (req, socket, head) => {
 wss.on('connection', (ws) => {
   const c: Client = { ws, subs: new Set(), focus: null, visible: true };
   clients.add(c);
-  send(c, { t: 'hello', sessions: sessions.list(), version: VERSION });
+  send(c, { t: 'hello', sessions: sessions.list(), teams: sessions.teams(), version: VERSION });
   let alive = true;
   ws.on('pong', () => { alive = true; });
   const ping = setInterval(() => {
@@ -312,7 +352,13 @@ wss.on('connection', (ws) => {
   });
 });
 
+let listenTries = 0;
 server.on('error', (e: NodeJS.ErrnoException) => {
+  // right after a self-restart the old process may still hold the port for a moment
+  if (e.code === 'EADDRINUSE' && process.env.AGENTDECK_RESTARTED && listenTries++ < 40) {
+    setTimeout(() => server.listen(cfg.port, cfg.host), 500);
+    return;
+  }
   if (e.code === 'EADDRINUSE') {
     console.error(`\n  ${cfg.host}:${cfg.port} 포트를 이미 다른 프로그램이 쓰고 있습니다.`);
     console.error(`  - AgentDeck이 이미 켜져 있다면 그대로 쓰면 됩니다. 확인: ss -ltnp | grep ${cfg.port}`);
@@ -330,6 +376,24 @@ server.listen(cfg.port, cfg.host, () => {
   console.log(`  login    : ${base}/login?token=${cfg.token}`);
   console.log(`  (behind tailscale serve, open https://<machine>.<tailnet>.ts.net/login?token=… once on each device)\n`);
 });
+
+/** after an update: start the new build and let this process go */
+function restartSelf() {
+  console.log('restarting for the update…');
+  sessions.shutdown();
+  for (const d of Object.values(drivers)) d.shutdown();
+  for (const c of clients) { try { c.ws.close(1012, 'restart'); } catch { /* ignore */ } }
+  server.close();
+  // systemd (Restart=on-failure) starts us again when we exit with an error code
+  if (process.env.INVOCATION_ID) { setTimeout(() => process.exit(75), 300); return; }
+  const log = openSync(join(cfg.dataDir, 'server.log'), 'a');
+  const child = spawn(process.execPath, process.argv.slice(1), {
+    cwd: process.cwd(), detached: true, stdio: ['ignore', log, log], env: { ...process.env, AGENTDECK_RESTARTED: '1' },
+  });
+  child.unref();
+  console.log(`새 서버 프로세스(pid ${child.pid})로 넘깁니다. 로그: ${join(cfg.dataDir, 'server.log')}`);
+  setTimeout(() => process.exit(0), 300);
+}
 
 function shutdown() {
   console.log('shutting down…');

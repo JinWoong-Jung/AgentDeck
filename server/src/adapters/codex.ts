@@ -3,7 +3,8 @@ import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { existsSync } from 'node:fs';
-import type { AgentInfo, EventBody, ExistingSession, FileDiff, Question, SessionMeta } from '../../../shared/types.js';
+import type { AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, Question, SessionMeta, UsageWindow, VersionInfo } from '../../../shared/types.js';
+import { type BinChoice, bundledCodexBin, isNpmGlobal, npmLatest, pickCodex, run } from '../bins.js';
 import { type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer, truncate } from './base.js';
 
 const MODES: AgentInfo['modes'] = [
@@ -35,17 +36,6 @@ function modeToPolicy(mode: string, cwd: string): { approvalPolicy: string; sand
   }
 }
 
-function resolveCodexBin(custom?: string): string {
-  if (custom) return custom;
-  try {
-    const req = createRequire(import.meta.url);
-    const pkg = req.resolve('@openai/codex/package.json');
-    const bin = join(dirname(pkg), 'bin', 'codex.js');
-    if (existsSync(bin)) return bin;
-  } catch { /* fall through */ }
-  return 'codex';
-}
-
 interface Handler {
   onNotification(method: string, params: Json): void;
   onRequest(id: number | string, method: string, params: Json): void;
@@ -71,7 +61,7 @@ class CodexServer {
   /** threadId -> runtime */
   handlers = new Map<string, Handler>();
 
-  constructor(private bin: string) {}
+  constructor(public bin: string) {}
 
   ensure(): Promise<void> {
     if (this.ready) return this.ready;
@@ -179,6 +169,13 @@ class CodexServer {
   stop() {
     try { this.proc?.kill(); } catch { /* ignore */ }
   }
+}
+
+function windowLabel(mins: number | null | undefined, fallback: string): string {
+  if (!mins) return fallback;
+  if (mins >= 10080 - 60 && mins <= 10080 + 60) return '주간';
+  if (mins < 60 * 24) return `${Math.round(mins / 60)}시간`;
+  return `${Math.round(mins / 1440)}일`;
 }
 
 function changesToDiffs(changes: any[] | undefined): FileDiff[] {
@@ -517,9 +514,19 @@ export class CodexDriver implements AgentDriver {
   kind = 'codex' as const;
   private server: CodexServer;
   private models: AgentInfo['models'] | null = null;
+  private choice: BinChoice;
+  private usageCache: { at: number; value: AgentUsage } | null = null;
 
-  constructor(bin?: string) {
-    this.server = new CodexServer(resolveCodexBin(bin));
+  constructor(private configured?: string) {
+    this.choice = { bin: configured ?? bundledCodexBin() ?? 'codex', source: configured ? 'config' : 'bundled' };
+    this.server = new CodexServer(this.choice.bin!);
+  }
+
+  /** pick the binary (again, e.g. after an update); takes effect when the app-server next starts */
+  async refresh() {
+    this.choice = await pickCodex(this.configured);
+    this.server.bin = this.choice.bin!;
+    console.log(`[codex] ${this.choice.source === 'bundled' ? 'AgentDeck에 포함된' : this.choice.bin} codex ${this.choice.version ?? ''}`.trim());
   }
 
   async info(): Promise<AgentInfo> {
@@ -570,6 +577,84 @@ export class CodexDriver implements AgentDriver {
       }
     }
     return out;
+  }
+
+  // ---------- following a thread used outside AgentDeck ----------
+
+  async transcriptPath(id: string): Promise<string | null> {
+    const r = await this.server.call('thread/read', { threadId: id, includeTurns: false });
+    return r?.thread?.path ?? null;
+  }
+
+  async readTranscript(id: string, _cwd: string, cursor?: string): Promise<{ events: EventBody[]; cursor: string }> {
+    const r = await this.server.call('thread/read', { threadId: id, includeTurns: true });
+    const items: any[] = (r?.thread?.turns ?? []).flatMap((t: any) => t.items ?? []);
+    const from = cursor === undefined ? items.length : Number(cursor);
+    if (!Number.isFinite(from) || from >= items.length) return { events: [], cursor: String(items.length) };
+    const out: EventBody[] = [];
+    const tr = new CodexTranslator((b) => out.push(b));
+    for (const item of items.slice(from)) {
+      if (item.type === 'userMessage') {
+        const text = (item.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n');
+        if (text) out.push({ kind: 'user_message', text });
+        continue;
+      }
+      tr.started(item);
+      tr.completed(item);
+    }
+    return { events: out, cursor: String(items.length) };
+  }
+
+  // ---------- plan usage ----------
+
+  async usage(): Promise<AgentUsage> {
+    if (this.usageCache && Date.now() - this.usageCache.at < 60_000) return this.usageCache.value;
+    const base: AgentUsage = { agent: 'codex', windows: [], updatedAt: Date.now() };
+    let value: AgentUsage;
+    try {
+      const r = await withTimeout(this.server.call('account/rateLimits/read', undefined), 20000, '사용량 조회 시간 초과');
+      const rl = r?.rateLimits;
+      const win = (w: any, fallback: string): UsageWindow | null => w ? {
+        label: windowLabel(w.windowDurationMins, fallback), usedPercent: w.usedPercent ?? null,
+        resetsAt: w.resetsAt ? (w.resetsAt < 1e12 ? w.resetsAt * 1000 : w.resetsAt) : null,
+      } : null;
+      const windows = [win(rl?.primary, '5시간'), win(rl?.secondary, '주간')].filter((w): w is UsageWindow => !!w);
+      value = windows.length ? { ...base, plan: rl?.planType ?? undefined, windows }
+        : { ...base, plan: rl?.planType ?? undefined, error: 'ChatGPT 요금제로 로그인한 경우에만 표시됩니다' };
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      value = { ...base, error: /auth|login/i.test(msg) ? 'ChatGPT 계정으로 로그인한 경우에만 표시됩니다' : msg };
+    }
+    this.usageCache = { at: Date.now(), value };
+    return value;
+  }
+
+  // ---------- versions ----------
+
+  async version(): Promise<VersionInfo> {
+    const latest = await npmLatest('@openai/codex');
+    const c = this.choice;
+    const npmGlobal = c.source !== 'bundled' && !!c.bin && isNpmGlobal(c.bin);
+    return {
+      current: this.server.version || c.version || '?', latest, source: c.source === 'bundled' ? 'AgentDeck에 포함' : c.bin,
+      canUpdate: npmGlobal,
+      note: c.source === 'bundled'
+        ? '서버에 codex를 설치하면(npm i -g @openai/codex) 그 버전을 쓰고, 여기서 바로 업데이트할 수 있습니다'
+        : !npmGlobal ? 'npm 전역 설치가 아니어서 설치한 방법(brew 등)으로 업데이트해 주세요' : undefined,
+    };
+  }
+
+  async update(): Promise<string> {
+    if (!(this.choice.source !== 'bundled' && this.choice.bin && isNpmGlobal(this.choice.bin))) throw new Error('npm으로 설치한 codex가 아닙니다');
+    const r = await run('npm', ['i', '-g', '@openai/codex@latest'], { timeout: 5 * 60_000 });
+    if (r.code !== 0) throw new Error(r.out || 'npm i -g @openai/codex 실패');
+    await this.refresh();
+    return r.out;
+  }
+
+  /** stop the app-server; the next request starts the (new) binary */
+  restart() {
+    this.refresh().catch(() => {}).finally(() => { this.models = null; this.server.stop(); });
   }
 
   shutdown() { this.server.stop(); }

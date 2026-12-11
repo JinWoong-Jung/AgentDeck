@@ -1,13 +1,16 @@
-// Team view: the lead session in the middle, its sub-agents around it, and the
-// hand-offs between them drawn as live edges. Nodes can be dragged; the canvas pans and zooms.
+// Team page: a team is built here from sessions that are already open. The main agent (lead) sits in the
+// middle, sub-agents around it, and hand-offs between them are drawn as live edges. Nodes can be dragged;
+// the canvas pans and zooms.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
 import clsx from 'clsx';
 import {
-  Plus, Link2, Maximize2, Minus, Square, Send, MoreHorizontal, ExternalLink, Pencil, Unlink, CornerDownLeft, Crown, AlertTriangle, Loader2,
+  Plus, Maximize2, Minus, Square, Send, MoreHorizontal, ExternalLink, Pencil, Unlink, CornerDownLeft, Crown, AlertTriangle, Loader2,
+  ArrowLeft, Users, Trash2, Target, UserPlus,
 } from 'lucide-react';
-import type { AgentKind, SessionMeta, TimelineEvent } from '../../../shared/types';
-import { useStore, actions, api, toast, watchSessions, goSession, type LiveEvent } from '../store';
+import type { AgentKind, SessionMeta, Team, TeamMemberRef, TimelineEvent } from '../../../shared/types';
+import { useStore, actions, api, toast, watchSessions, goSession, teamOf, type LiveEvent } from '../store';
 import { AgentMark, Button, Modal, StatusDot, stateText, useDismiss, agentLabel, shortPath } from './ui';
+import { Composer } from './Composer';
 
 type Pt = { x: number; y: number };
 const LEAD_W = 300;
@@ -18,8 +21,8 @@ function defaultPos(i: number, n: number): Pt {
   return { x: Math.round(Math.cos(a) * 480), y: Math.round(Math.sin(a) * 340) };
 }
 
-function loadLayout(leadId: string): Record<string, Pt> {
-  try { return JSON.parse(localStorage.getItem(`team:${leadId}`) ?? '{}'); } catch { return {}; }
+function loadLayout(teamId: string): Record<string, Pt> {
+  try { return JSON.parse(localStorage.getItem(`team:${teamId}`) ?? '{}'); } catch { return {}; }
 }
 
 /** control point of the edge lead -> member, bent a little so lines do not look rigid */
@@ -35,7 +38,7 @@ function plain(md: string) {
 }
 
 /** one line describing what a member is doing right now */
-function activity(s: SessionMeta, events: TimelineEvent[] = [], live: Record<string, LiveEvent> = {}): { tone: 'warn' | 'live' | 'done' | 'none'; text: string } {
+function activity(s: SessionMeta, task: string | undefined, events: TimelineEvent[] = [], live: Record<string, LiveEvent> = {}): { tone: 'warn' | 'live' | 'done' | 'none'; text: string } {
   if (s.pending > 0) return { tone: 'warn', text: `승인 대기 ${s.pending}건 · 열어서 확인하세요` };
   if (s.state === 'running' || s.state === 'starting') {
     const streaming = Object.values(live).filter((l) => l.kind === 'assistant_delta').pop() as any;
@@ -52,21 +55,100 @@ function activity(s: SessionMeta, events: TimelineEvent[] = [], live: Record<str
     if (e.kind === 'assistant_message' && !e.parent) return { tone: 'done', text: plain(e.text).slice(0, 160) };
     if (e.kind === 'user_message') break;
   }
-  return { tone: 'none', text: s.task ? '' : '아직 맡은 작업이 없습니다' };
+  return { tone: 'none', text: task ? '' : '아직 맡은 작업이 없습니다' };
 }
 
-export function TeamView({ lead, current }: { lead: SessionMeta; current: string }) {
+
+type Member = { s: SessionMeta; ref: TeamMemberRef };
+type ModalState =
+  | { mode: 'lead' }
+  | { mode: 'add' }
+  | { mode: 'edit'; m: Member }
+  | { mode: 'goal' };
+
+export function TeamPage({ id, onBack }: { id: string; onBack: () => void }) {
+  const team = useStore((s) => s.teams[id]);
   const sessions = useStore((s) => s.sessions);
+  const agents = useStore((s) => s.agents);
+  const [modal, setModal] = useState<ModalState | null>(null);
+  const [editingName, setEditingName] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const menuRef = useDismiss(menu, () => setMenu(false));
+
+  if (!team) return <div className="grid h-full place-items-center text-faint">팀을 찾을 수 없습니다</div>;
+  const lead = team.leadId ? sessions[team.leadId] : undefined;
+  const members: Member[] = team.members.map((ref) => ({ s: sessions[ref.sessionId], ref })).filter((m) => m.s && !m.s.archived);
+  const leadInfo = agents.find((a) => a.agent === lead?.agent);
+
+  return (
+    <div className="flex h-full min-w-0 flex-col">
+      <header className="pt-safe z-20 border-b border-line bg-bg/85 backdrop-blur-md">
+        <div className="flex items-center gap-2 px-3 py-2 sm:px-5">
+          <button onClick={onBack} className="grid size-9 place-items-center rounded-[9px] text-muted hover:bg-tint md:hidden"><ArrowLeft size={19} /></button>
+          <span className="grid size-8 shrink-0 place-items-center rounded-[9px] bg-tint text-muted"><Users size={16} /></span>
+          <div className="min-w-0 flex-1">
+            {editingName ? (
+              <input autoFocus defaultValue={team.name}
+                onBlur={(e) => { setEditingName(false); const v = e.target.value.trim(); if (v && v !== team.name) actions.updateTeam(id, { name: v }).catch((x) => toast(x.message, 'error')); }}
+                onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') setEditingName(false); }}
+                className="w-full rounded-[7px] border border-line bg-surface px-2 py-0.5 text-[15px] font-semibold outline-none" />
+            ) : (
+              <div className="truncate text-[15px] font-semibold" onDoubleClick={() => setEditingName(true)}>{team.name}</div>
+            )}
+            <div className="flex items-center gap-1.5 truncate text-[12px] text-faint">
+              <span>메인 {lead ? <b className="font-medium text-muted">{lead.title}</b> : '없음'}</span>
+              <span>·</span><span>서브 {members.length}명</span>
+              {team.goal && <><span>·</span><span className="truncate" title={team.goal}>{team.goal.split('\n')[0]}</span></>}
+            </div>
+          </div>
+          <Button size="sm" variant="outline" onClick={() => setModal({ mode: 'goal' })} className="max-sm:hidden"><Target size={14} />팀 목표</Button>
+          <div ref={menuRef} className="relative">
+            <button onClick={() => setMenu((m) => !m)} className="grid size-9 place-items-center rounded-[9px] text-muted hover:bg-tint"><MoreHorizontal size={18} /></button>
+            {menu && (
+              <div className="rise absolute right-0 top-full z-50 mt-1 w-[220px] rounded-card border border-line bg-surface p-1 shadow-card">
+                <Item icon={<Pencil size={14} />} onClick={() => { setMenu(false); setEditingName(true); }}>이름 바꾸기</Item>
+                <Item icon={<Target size={14} />} onClick={() => { setMenu(false); setModal({ mode: 'goal' }); }}>팀 목표 수정</Item>
+                <Item icon={<Crown size={14} />} onClick={() => { setMenu(false); setModal({ mode: 'lead' }); }}>{lead ? '메인 에이전트 바꾸기' : '메인 에이전트 지정'}</Item>
+                <Item icon={<Trash2 size={14} />} danger onClick={() => {
+                  setMenu(false);
+                  if (confirm(`'${team.name}' 팀을 해체할까요? 세션과 대화는 그대로 남습니다.`)) { actions.removeTeam(id).then(onBack).catch((e) => toast(e.message, 'error')); }
+                }}>팀 해체</Item>
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <div className="min-h-0 flex-1">
+        <TeamCanvas team={team} lead={lead} members={members} setModal={setModal} />
+      </div>
+
+      {lead && (
+        <div className="pb-safe border-t border-line bg-bg">
+          <div className="mx-auto max-w-[860px] truncate px-5 pt-2.5 text-[12px] text-faint">
+            <span className="mr-1 inline-block align-[-1px]"><AgentMark agent={lead.agent} size={12} /></span>
+            메인 <b className="font-semibold text-muted">{lead.title}</b>에게 지시
+            <span className="max-sm:hidden"> · {lead.agent === 'claude' ? '메인 에이전트가 서브에이전트에게 일을 나눠 맡깁니다' : 'Codex는 자동 위임을 못 하니, 각 카드의 "지시"로 직접 맡기세요'}</span>
+          </div>
+          <Composer session={lead} info={leadInfo} />
+        </div>
+      )}
+      {modal && <TeamModal team={team} lead={lead} state={modal} onClose={() => setModal(null)} />}
+    </div>
+  );
+}
+
+function TeamCanvas({ team, lead, members, setModal }: {
+  team: Team; lead?: SessionMeta; members: Member[]; setModal: (m: ModalState) => void;
+}) {
   const data = useStore((s) => s.data);
-  const members = useMemo(
-    () => Object.values(sessions).filter((s) => s.parentId === lead.id && !s.archived).sort((a, b) => a.createdAt - b.createdAt),
-    [sessions, lead.id]);
-  const ids = useMemo(() => [lead.id, ...members.map((m) => m.id)], [lead.id, members]);
+  const LEAD = lead?.id ?? '__lead';
+  const ids = useMemo(() => [...(lead ? [lead.id] : []), ...members.map((m) => m.s.id)], [lead, members]);
   useEffect(() => watchSessions(ids), [ids.join(',')]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const [layout, setLayout] = useState<Record<string, Pt>>(() => loadLayout(lead.id));
-  const pos = (id: string, i: number): Pt => (id === lead.id ? layout[id] ?? { x: 0, y: 0 } : layout[id] ?? defaultPos(i, members.length));
-  const saveLayout = (next: Record<string, Pt>) => { setLayout(next); localStorage.setItem(`team:${lead.id}`, JSON.stringify(next)); };
+  const [layout, setLayout] = useState<Record<string, Pt>>(() => loadLayout(team.id));
+  const pos = (id: string, i: number): Pt => (id === LEAD ? layout.__lead ?? { x: 0, y: 0 } : layout[id] ?? defaultPos(i, members.length));
+  const saveLayout = (next: Record<string, Pt>) => { setLayout(next); localStorage.setItem(`team:${team.id}`, JSON.stringify(next)); };
 
   const box = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
@@ -82,7 +164,7 @@ export function TeamView({ lead, current }: { lead: SessionMeta; current: string
 
   const fit = () => {
     if (!size.w) return;
-    const pts = ids.map((id, i) => pos(id, i - 1));
+    const pts = [pos(LEAD, -1), ...members.map((m, i) => pos(m.s.id, i))];
     const minX = Math.min(...pts.map((p) => p.x)) - LEAD_W / 2 - 30, maxX = Math.max(...pts.map((p) => p.x)) + LEAD_W / 2 + 30;
     const minY = Math.min(...pts.map((p) => p.y)) - 140, maxY = Math.max(...pts.map((p) => p.y)) + 140;
     const top = 60; // room for the toolbar
@@ -96,7 +178,7 @@ export function TeamView({ lead, current }: { lead: SessionMeta; current: string
   const drag = useRef<{ kind: 'pan' | 'node'; id?: string; sx: number; sy: number; ox: number; oy: number; moved: boolean } | null>(null);
   const onDown = (e: RPointerEvent, id?: string) => {
     if (e.button !== 0 || (e.target as HTMLElement).closest('button,textarea,input,a')) return;
-    const p = id ? pos(id, members.findIndex((m) => m.id === id)) : { x: view.x, y: view.y };
+    const p = id ? pos(id, members.findIndex((m) => m.s.id === id)) : { x: view.x, y: view.y };
     drag.current = { kind: id ? 'node' : 'pan', id, sx: e.clientX, sy: e.clientY, ox: p.x, oy: p.y, moved: false };
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
     e.stopPropagation();
@@ -106,8 +188,9 @@ export function TeamView({ lead, current }: { lead: SessionMeta; current: string
     if (!d) return;
     const dx = e.clientX - d.sx, dy = e.clientY - d.sy;
     if (Math.abs(dx) + Math.abs(dy) > 3) d.moved = true;
+    const key = d.id === LEAD ? '__lead' : d.id!;
     if (d.kind === 'pan') setView((v) => ({ ...v, x: d.ox + dx, y: d.oy + dy }));
-    else setLayout((l) => ({ ...l, [d.id!]: { x: Math.round(d.ox + dx / view.k), y: Math.round(d.oy + dy / view.k) } }));
+    else setLayout((l) => ({ ...l, [key]: { x: Math.round(d.ox + dx / view.k), y: Math.round(d.oy + dy / view.k) } }));
   };
   const onUp = () => {
     const d = drag.current;
@@ -147,31 +230,34 @@ export function TeamView({ lead, current }: { lead: SessionMeta; current: string
     return () => clearInterval(t);
   }, []);
 
-  const [modal, setModal] = useState<null | { mode: 'new' | 'link' } | { mode: 'edit'; s: SessionMeta }>(null);
   const compact = size.w > 0 && size.w < 640;
-  const leadPos = pos(lead.id, -1);
+  const leadPos = pos(LEAD, -1);
 
   const toolbar = (
     <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
-      <Button size="sm" variant="ink" onClick={() => setModal({ mode: 'new' })}><Plus size={15} /> 서브에이전트 추가</Button>
-      <Button size="sm" variant="outline" onClick={() => setModal({ mode: 'link' })}><Link2 size={14} /> 기존 세션 연결</Button>
+      {!lead && <Button size="sm" variant="ink" onClick={() => setModal({ mode: 'lead' })}><Crown size={14} /> 메인 에이전트 지정</Button>}
+      <Button size="sm" variant={lead ? 'ink' : 'outline'} onClick={() => setModal({ mode: 'add' })}><UserPlus size={14} /> 서브에이전트 추가</Button>
     </div>
   );
+
+  const leadNode = (drag?: (e: RPointerEvent) => void) => lead
+    ? <Node s={lead} team={team} lead task={team.goal} data={data[lead.id]} onDragStart={drag} onEdit={() => setModal({ mode: 'goal' })} />
+    : <LeadSlot onPick={() => setModal({ mode: 'lead' })} onDragStart={drag} />;
 
   return (
     <div className="relative h-full min-h-0">
       {compact ? (
         <div ref={box} className="h-full overflow-y-auto px-4 py-4">
           <div className="mb-3">{toolbar}</div>
-          <Node s={lead} lead current={current === lead.id} data={data[lead.id]} onEdit={() => setModal({ mode: 'edit', s: lead })} leadId={lead.id} />
+          {leadNode()}
           <div className="ml-6 border-l-2 border-dashed border-line-strong pl-4 pt-3">
             {members.map((m) => (
-              <div key={m.id} className="relative mb-3">
-                <span className={clsx('absolute -left-[18px] top-6 h-0.5 w-4', m.state === 'running' ? 'bg-ok' : 'bg-line-strong')} />
-                <Node s={m} current={current === m.id} data={data[m.id]} onEdit={() => setModal({ mode: 'edit', s: m })} leadId={lead.id} />
+              <div key={m.s.id} className="relative mb-3">
+                <span className={clsx('absolute -left-[18px] top-6 h-0.5 w-4', m.s.state === 'running' ? 'bg-ok' : 'bg-line-strong')} />
+                <Node s={m.s} team={team} role={m.ref.role} task={m.ref.task} data={data[m.s.id]} onEdit={() => setModal({ mode: 'edit', m })} />
               </div>
             ))}
-            {!members.length && <EmptyTeam />}
+            {!members.length && <EmptyTeam hasLead={!!lead} />}
           </div>
         </div>
       ) : (
@@ -188,33 +274,34 @@ export function TeamView({ lead, current }: { lead: SessionMeta; current: string
             </div>
           </div>
           {!members.length && (
-            <div className="pointer-events-none absolute inset-x-0 bottom-6 z-10 flex justify-center"><EmptyTeam /></div>
+            <div className="pointer-events-none absolute inset-x-0 bottom-6 z-10 flex justify-center"><EmptyTeam hasLead={!!lead} /></div>
           )}
           <div className="absolute left-0 top-0 origin-top-left" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` }}>
             <svg className="absolute left-0 top-0 overflow-visible" width="1" height="1">
-              {members.map((m, i) => {
+              {members.map(({ s: m }, i) => {
                 const p = pos(m.id, i);
                 const c = ctrl(leadPos, p);
                 const busy = m.state === 'running' || m.state === 'starting';
                 const warn = m.pending > 0 || m.state === 'waiting';
-                const color = warn ? 'var(--warn)' : m.state === 'error' ? 'var(--err)' : busy ? `var(--${m.agent})` : 'var(--border-strong)';
+                const color = !lead ? 'var(--border-strong)' : warn ? 'var(--warn)' : m.state === 'error' ? 'var(--err)' : busy ? `var(--${m.agent})` : 'var(--border-strong)';
                 return (
                   <g key={m.id}>
-                    {busy && <path d={qpath(leadPos, c, p)} fill="none" stroke={color} strokeOpacity=".18" strokeWidth="10" strokeLinecap="round" />}
+                    {busy && lead && <path d={qpath(leadPos, c, p)} fill="none" stroke={color} strokeOpacity=".18" strokeWidth="10" strokeLinecap="round" />}
                     <path d={qpath(leadPos, c, p)} fill="none" stroke={color} strokeWidth={busy || warn ? 2.2 : 1.6}
-                      className={clsx(busy && 'edge-flow', warn && 'edge-wait')} strokeLinecap="round" />
+                      strokeDasharray={lead ? undefined : '5 6'}
+                      className={clsx(lead && busy && 'edge-flow', lead && warn && 'edge-wait')} strokeLinecap="round" />
                   </g>
                 );
               })}
-              {pulses.map((pl) => {
+              {lead && pulses.map((pl) => {
                 const leadToMember = pl.from === lead.id;
                 const mid = leadToMember ? pl.to : pl.from;
-                const i = members.findIndex((m) => m.id === mid);
+                const i = members.findIndex((m) => m.s.id === mid);
                 if (i < 0) return null;
                 const p = pos(mid, i);
                 const c = ctrl(leadPos, p);
                 const d = leadToMember ? qpath(leadPos, c, p) : qpath(p, c, leadPos);
-                const color = `var(--${(leadToMember ? lead : members[i]).agent})`;
+                const color = `var(--${(leadToMember ? lead : members[i].s).agent})`;
                 return (
                   <g key={pl.key} className="pulse-travel">
                     <circle r="9" fill={color} opacity=".25"><animateMotion dur="1.2s" fill="freeze" path={d} /></circle>
@@ -224,39 +311,51 @@ export function TeamView({ lead, current }: { lead: SessionMeta; current: string
               })}
             </svg>
             {members.map((m, i) => {
-              const p = pos(m.id, i);
+              const p = pos(m.s.id, i);
               const c = ctrl(leadPos, p);
               const mid = { x: 0.25 * leadPos.x + 0.5 * c.x + 0.25 * p.x, y: 0.25 * leadPos.y + 0.5 * c.y + 0.25 * p.y };
-              return m.role ? (
-                <div key={'l' + m.id} className="absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border border-line bg-bg px-2.5 py-0.5 text-[11.5px] font-medium text-muted shadow-soft"
-                  style={{ left: mid.x, top: mid.y }}>{m.role}</div>
+              return m.ref.role ? (
+                <div key={'l' + m.s.id} className="absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border border-line bg-bg px-2.5 py-0.5 text-[11.5px] font-medium text-muted shadow-soft"
+                  style={{ left: mid.x, top: mid.y }}>{m.ref.role}</div>
               ) : null;
             })}
             <div className="absolute -translate-x-1/2 -translate-y-1/2" style={{ left: leadPos.x, top: leadPos.y, width: LEAD_W }}>
-              <Node s={lead} lead current={current === lead.id} data={data[lead.id]} onDragStart={(e) => onDown(e, lead.id)}
-                onEdit={() => setModal({ mode: 'edit', s: lead })} leadId={lead.id} />
+              {leadNode((e) => onDown(e, LEAD))}
             </div>
             {members.map((m, i) => {
-              const p = pos(m.id, i);
+              const p = pos(m.s.id, i);
               return (
-                <div key={m.id} className="absolute -translate-x-1/2 -translate-y-1/2" style={{ left: p.x, top: p.y, width: NODE_W }}>
-                  <Node s={m} current={current === m.id} data={data[m.id]} onDragStart={(e) => onDown(e, m.id)}
-                    onEdit={() => setModal({ mode: 'edit', s: m })} leadId={lead.id} />
+                <div key={m.s.id} className="absolute -translate-x-1/2 -translate-y-1/2" style={{ left: p.x, top: p.y, width: NODE_W }}>
+                  <Node s={m.s} team={team} role={m.ref.role} task={m.ref.task} data={data[m.s.id]} onDragStart={(e) => onDown(e, m.s.id)}
+                    onEdit={() => setModal({ mode: 'edit', m })} />
                 </div>
               );
             })}
           </div>
         </div>
       )}
-      {modal && <MemberModal lead={lead} state={modal} onClose={() => setModal(null)} />}
     </div>
   );
 }
 
-function EmptyTeam() {
+function LeadSlot({ onPick, onDragStart }: { onPick: () => void; onDragStart?: (e: RPointerEvent) => void }) {
   return (
-    <div className="max-w-[360px] rounded-card border border-dashed border-line-strong bg-surface/80 px-4 py-3 text-center text-[13px] text-muted backdrop-blur">
-      서브에이전트를 추가하면 리더가 일을 나눠 맡기고, 결과가 이 화면에서 오가는 게 보입니다.
+    <div onPointerDown={onDragStart}
+      className="rounded-card border-2 border-dashed border-line-strong bg-surface/70 px-5 py-6 text-center backdrop-blur">
+      <span className="mx-auto grid size-9 place-items-center rounded-full bg-tint text-muted"><Crown size={17} /></span>
+      <div className="mt-2 text-[14px] font-semibold">메인 에이전트</div>
+      <div className="mt-0.5 text-[12.5px] text-faint">열려 있는 세션 중 하나를 골라 팀의 중심으로 둡니다</div>
+      <Button size="sm" variant="ink" className="mt-3" onClick={onPick}>세션 고르기</Button>
+    </div>
+  );
+}
+
+function EmptyTeam({ hasLead }: { hasLead: boolean }) {
+  return (
+    <div className="max-w-[380px] rounded-card border border-dashed border-line-strong bg-surface/80 px-4 py-3 text-center text-[13px] text-muted backdrop-blur">
+      {hasLead
+        ? '서브에이전트를 추가하면 메인 에이전트가 일을 나눠 맡기고, 결과가 이 화면에서 오가는 게 보입니다.'
+        : '메인 에이전트를 정하고 서브에이전트를 붙이세요. 지금 열려 있는 세션에서 고르거나 새로 만들 수 있습니다.'}
     </div>
   );
 }
@@ -265,8 +364,8 @@ function IconBtn({ children, ...p }: React.ButtonHTMLAttributes<HTMLButtonElemen
   return <button {...p} className="grid size-7 place-items-center rounded-[7px] text-muted hover:bg-tint hover:text-fg">{children}</button>;
 }
 
-function Node({ s, lead, current, data, onDragStart, onEdit, leadId }: {
-  s: SessionMeta; lead?: boolean; current: boolean; leadId: string;
+function Node({ s, team, lead, role, task, data, onDragStart, onEdit }: {
+  s: SessionMeta; team: Team; lead?: boolean; role?: string; task?: string;
   data?: { events: TimelineEvent[]; live: Record<string, LiveEvent>; loaded: boolean };
   onDragStart?: (e: RPointerEvent) => void; onEdit: () => void;
 }) {
@@ -274,9 +373,10 @@ function Node({ s, lead, current, data, onDragStart, onEdit, leadId }: {
   const [text, setText] = useState('');
   const [menu, setMenu] = useState(false);
   const menuRef = useDismiss(menu, () => setMenu(false));
-  const act = activity(s, data?.events, data?.live);
+  const act = activity(s, task, data?.events, data?.live);
   const busy = s.state === 'running' || s.state === 'starting';
   const warn = s.pending > 0 || s.state === 'waiting';
+  const fail = (e: any) => toast(e?.message ?? String(e), 'error');
 
   const send = () => {
     if (!text.trim()) return;
@@ -288,7 +388,7 @@ function Node({ s, lead, current, data, onDragStart, onEdit, leadId }: {
     <div onPointerDown={(e) => e.stopPropagation()}
       className={clsx('rise rounded-card border bg-surface shadow-card transition-shadow',
         warn ? 'border-warn/60' : busy ? (s.agent === 'claude' ? 'border-claude/50' : 'border-codex/50') : 'border-line',
-        current && 'ring-2 ring-ink/15', busy && 'node-glow')}
+        busy && 'node-glow')}
       style={busy ? { ['--glow' as any]: `var(--${s.agent})` } : undefined}>
       <div onPointerDown={onDragStart} className={clsx('flex items-center gap-2 px-3.5 pt-3', onDragStart && 'cursor-grab active:cursor-grabbing')}>
         <span className={clsx('grid size-7 shrink-0 place-items-center rounded-[9px]', s.agent === 'claude' ? 'bg-claude-soft' : 'bg-codex-soft')}>
@@ -297,7 +397,7 @@ function Node({ s, lead, current, data, onDragStart, onEdit, leadId }: {
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <button onClick={() => goSession(s.id)} className={clsx('truncate text-left font-semibold hover:underline', lead ? 'text-[15px]' : 'text-[14px]')}>{s.title}</button>
-            {lead && <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-ink px-1.5 py-px text-[10.5px] font-semibold text-ink-fg"><Crown size={10} />리더</span>}
+            {lead && <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-ink px-1.5 py-px text-[10.5px] font-semibold text-ink-fg"><Crown size={10} />메인</span>}
           </div>
           <div className="flex items-center gap-1.5 text-[11.5px] text-faint">
             <StatusDot s={s} className="size-1.5" />
@@ -308,26 +408,30 @@ function Node({ s, lead, current, data, onDragStart, onEdit, leadId }: {
         <div ref={menuRef} className="relative">
           <button onClick={() => setMenu((m) => !m)} className="grid size-7 place-items-center rounded-[7px] text-faint hover:bg-tint hover:text-fg"><MoreHorizontal size={16} /></button>
           {menu && (
-            <div className="rise absolute right-0 top-full z-50 mt-1 w-[210px] rounded-card border border-line bg-surface p-1 shadow-card">
+            <div className="rise absolute right-0 top-full z-50 mt-1 w-[220px] rounded-card border border-line bg-surface p-1 shadow-card">
               <Item icon={<ExternalLink size={14} />} onClick={() => goSession(s.id)}>대화 열기</Item>
-              <Item icon={<Pencil size={14} />} onClick={() => { setMenu(false); onEdit(); }}>{lead ? '역할 설명 수정' : '역할 · 작업 수정'}</Item>
+              <Item icon={<Pencil size={14} />} onClick={() => { setMenu(false); onEdit(); }}>{lead ? '팀 목표 수정' : '역할 · 세부 작업 수정'}</Item>
               {!lead && (
-                <Item icon={<CornerDownLeft size={14} />} onClick={() => { setMenu(false); actions.forward(s.id, leadId).then(() => toast('리더에게 결과를 전달했습니다')).catch((e) => toast(e.message, 'error')); }}>
-                  최근 결과를 리더에게 전달
+                <Item icon={<Crown size={14} />} onClick={() => { setMenu(false); actions.updateTeam(team.id, { leadId: s.id }).catch(fail); }}>메인 에이전트로 지정</Item>
+              )}
+              {!lead && team.leadId && (
+                <Item icon={<CornerDownLeft size={14} />} onClick={() => { setMenu(false); actions.forward(s.id, team.leadId!).then(() => toast('메인 에이전트에게 결과를 전달했습니다')).catch(fail); }}>
+                  최근 결과를 메인에게 전달
                 </Item>
               )}
-              {!lead && (
-                <Item icon={<Unlink size={14} />} danger onClick={() => { setMenu(false); actions.setTeam(s.id, { parentId: null }).catch((e) => toast(e.message, 'error')); }}>팀에서 빼기</Item>
-              )}
+              <Item icon={<Unlink size={14} />} danger onClick={() => {
+                setMenu(false);
+                (lead ? actions.updateTeam(team.id, { leadId: null }) : actions.removeMember(team.id, s.id)).catch(fail);
+              }}>{lead ? '메인 에이전트에서 내리기' : '팀에서 빼기'}</Item>
             </div>
           )}
         </div>
       </div>
 
-      {(s.role || s.task) && (
+      {(role || task) && (
         <div className="px-3.5 pt-2.5">
-          {s.role && !lead && <div className="text-[12px] font-semibold text-muted">{s.role}</div>}
-          {s.task && <div className="line-clamp-2 text-[12.5px] leading-snug text-muted" title={s.task}>{s.task}</div>}
+          {role && !lead && <div className="text-[12px] font-semibold text-muted">{role}</div>}
+          {task && <div className="line-clamp-2 whitespace-pre-line text-[12.5px] leading-snug text-muted" title={task}>{task}</div>}
         </div>
       )}
 
@@ -372,115 +476,153 @@ function Item({ icon, children, onClick, danger }: { icon: React.ReactNode; chil
   );
 }
 
-// ---------------- add / link / edit ----------------
+// ---------------- pick lead / add / edit / goal ----------------
 
-function MemberModal({ lead, state, onClose }: { lead: SessionMeta; state: { mode: 'new' | 'link' } | { mode: 'edit'; s: SessionMeta }; onClose: () => void }) {
-  const agents = useStore((s) => s.agents);
+/** open sessions that are not in another team */
+function useCandidates(team: Team) {
   const sessions = useStore((s) => s.sessions);
-  const home = useStore((s) => s.home);
-  const editing = state.mode === 'edit' ? state.s : null;
-  const [agent, setAgent] = useState<AgentKind>(lead.agent === 'claude' ? 'codex' : 'claude');
-  const base = lead.title.split(/[-_ ]/)[0] || lead.title;
-  const [name, setName] = useState('');
-  const [role, setRole] = useState(editing?.role ?? '');
-  const [task, setTask] = useState(editing?.task ?? '');
-  const [cwd, setCwd] = useState(lead.cwd);
-  const [start, setStart] = useState(true);
-  const [pick, setPick] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const teams = useStore((s) => s.teams);
+  return useMemo(() => Object.values(sessions)
+    .filter((s) => !s.archived && !teamOf(teams, s.id))
+    .sort((a, b) => b.updatedAt - a.updatedAt), [sessions, teams, team]); // eslint-disable-line react-hooks/exhaustive-deps
+}
 
-  const candidates = useMemo(() => {
-    const hasKids = new Set(Object.values(sessions).map((s) => s.parentId).filter(Boolean));
-    return Object.values(sessions)
-      .filter((s) => !s.archived && s.id !== lead.id && !s.parentId && !hasKids.has(s.id))
-      .sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [sessions, lead.id]);
+function SessionPicker({ list, pick, setPick }: { list: SessionMeta[]; pick: string | null; setPick: (id: string) => void }) {
+  const home = useStore((s) => s.home);
+  return (
+    <div className="max-h-[240px] space-y-1 overflow-y-auto rounded-ctl border border-line p-1">
+      {list.length ? list.map((c) => (
+        <button key={c.id} onClick={() => setPick(c.id)}
+          className={clsx('flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left', pick === c.id ? 'bg-tint ring-1 ring-line-strong' : 'hover:bg-tint')}>
+          <AgentMark agent={c.agent} size={14} />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-[13.5px] font-medium">{c.title}</span>
+            <span className="block truncate font-mono text-[11px] text-faint">{shortPath(c.cwd, home)}</span>
+          </span>
+          <StatusDot s={c} className="size-1.5" />
+        </button>
+      )) : <div className="px-3 py-6 text-center text-[13px] text-faint">팀에 넣을 수 있는 열린 세션이 없습니다<br />(다른 팀에 속한 세션은 그 팀에서 먼저 빼 주세요)</div>}
+    </div>
+  );
+}
+
+function TeamModal({ team, lead, state, onClose }: { team: Team; lead?: SessionMeta; state: ModalState; onClose: () => void }) {
+  const agents = useStore((s) => s.agents);
+  const defaultCwd = useStore((s) => s.defaultCwd);
+  const candidates = useCandidates(team);
+  const editing = state.mode === 'edit' ? state.m : null;
+  const [tab, setTab] = useState<'open' | 'new'>('open');
+  const [pick, setPick] = useState<string | null>(null);
+  const [agent, setAgent] = useState<AgentKind>(lead?.agent === 'codex' ? 'claude' : lead ? 'codex' : 'claude');
+  const [name, setName] = useState('');
+  const [role, setRole] = useState(editing?.ref.role ?? '');
+  const [task, setTask] = useState(editing?.ref.task ?? '');
+  const [teamName, setTeamName] = useState(team.name);
+  const [goal, setGoal] = useState(team.goal ?? '');
+  const [cwd, setCwd] = useState(lead?.cwd ?? defaultCwd);
+  const [start, setStart] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const base = (lead?.title ?? team.name).split(/[-_ ]/)[0] || team.name;
 
   async function submit() {
     setBusy(true);
     try {
-      if (state.mode === 'new') {
-        await api<SessionMeta>('/api/sessions', {
-          json: { agent, cwd, title: name.trim() || `${base}-${role.trim() || 'sub'}`, parentId: lead.id, role, task, start: start && !!task.trim() },
-        });
-      } else if (state.mode === 'link') {
+      if (state.mode === 'lead') {
         if (!pick) return;
-        await actions.setTeam(pick, { parentId: lead.id, role, task });
-        if (start && task.trim()) actions.send(pick, task.trim());
-      } else if (editing) {
-        await actions.setTeam(editing.id, { role, task });
+        await actions.updateTeam(team.id, { leadId: pick });
+      } else if (state.mode === 'goal') {
+        await actions.updateTeam(team.id, { name: teamName, goal });
+      } else if (state.mode === 'edit') {
+        await actions.setMember(team.id, editing!.s.id, { role, task });
+      } else if (tab === 'open') {
+        if (!pick) return;
+        await actions.setMember(team.id, pick, { role, task, start: start && !!task.trim() });
+      } else {
+        await api<SessionMeta>('/api/sessions', {
+          json: { agent, cwd, title: name.trim() || `${base}-${role.trim() || 'sub'}`, teamId: team.id, role, task, start: start && !!task.trim() },
+        });
       }
       onClose();
     } catch (e: any) { toast(e.message, 'error'); } finally { setBusy(false); }
   }
 
-  const title = state.mode === 'new' ? '서브에이전트 추가' : state.mode === 'link' ? '기존 세션을 팀에 연결' : `${editing!.title} · ${editing!.parentId ? '역할과 작업' : '리더 설명'}`;
-  const isLeadEdit = editing && !editing.parentId;
-  const can = state.mode === 'link' ? !!pick : true;
+  const title = state.mode === 'lead' ? (lead ? '메인 에이전트 바꾸기' : '메인 에이전트 지정')
+    : state.mode === 'goal' ? '팀 이름과 목표'
+    : state.mode === 'edit' ? `${editing!.s.title} · 역할과 세부 작업` : '서브에이전트 추가';
+  const can = state.mode === 'lead' || (state.mode === 'add' && tab === 'open') ? !!pick : true;
 
   return (
     <Modal open onClose={onClose} title={title}>
       <div className="space-y-4 p-5">
-        {state.mode === 'new' && (
+        {state.mode === 'lead' && (
           <>
-            <div className="grid grid-cols-2 gap-2">
-              {(['claude', 'codex'] as const).map((a) => {
-                const info = agents.find((x) => x.agent === a);
-                return (
-                  <button key={a} onClick={() => setAgent(a)} disabled={info && !info.available}
-                    className={clsx('flex items-center gap-2.5 rounded-ctl border px-3 py-2.5 text-left disabled:opacity-40', agent === a ? 'border-ink bg-surface shadow-soft' : 'border-line hover:bg-tint')}>
-                    <AgentMark agent={a} size={16} />
-                    <span className="text-[13.5px] font-medium">{agentLabel(a)}</span>
-                  </button>
-                );
-              })}
-            </div>
-            <Field label="이름">
-              <input value={name} onChange={(e) => setName(e.target.value)} placeholder={`${base}-code`} className={inputCls} />
+            <p className="text-[13px] leading-relaxed text-muted">메인 에이전트는 팀의 중심입니다. 서브에이전트들에게 일을 나눠 맡기고 결과를 모읍니다 (Claude Code는 자동으로, Codex는 직접 지시).</p>
+            <SessionPicker list={candidates} pick={pick} setPick={setPick} />
+          </>
+        )}
+
+        {state.mode === 'goal' && (
+          <>
+            <Field label="팀 이름"><input value={teamName} onChange={(e) => setTeamName(e.target.value)} className={inputCls} /></Field>
+            <Field label="팀 목표" hint="메인 에이전트가 계속 참고합니다">
+              <textarea value={goal} onChange={(e) => setGoal(e.target.value)} rows={7}
+                placeholder="예: CVPR 논문 리버틀과 랩세미나 발표 준비. 수치는 반올림 전 값과 출처가 있어야 채택…"
+                className={clsx(inputCls, 'h-auto resize-y py-2 leading-relaxed')} />
             </Field>
           </>
         )}
-        {state.mode === 'link' && (
-          <Field label="연결할 세션">
-            <div className="max-h-[220px] space-y-1 overflow-y-auto rounded-ctl border border-line p-1">
-              {candidates.length ? candidates.map((c) => (
-                <button key={c.id} onClick={() => setPick(c.id)}
-                  className={clsx('flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left', pick === c.id ? 'bg-tint ring-1 ring-line-strong' : 'hover:bg-tint')}>
-                  <AgentMark agent={c.agent} size={14} />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[13.5px] font-medium">{c.title}</span>
-                    <span className="block truncate font-mono text-[11px] text-faint">{shortPath(c.cwd, home)}</span>
-                  </span>
-                </button>
-              )) : <div className="px-3 py-6 text-center text-[13px] text-faint">연결할 수 있는 세션이 없습니다</div>}
+
+        {state.mode === 'add' && (
+          <>
+            <div className="flex rounded-[10px] border border-line bg-surface p-0.5">
+              {([['open', '열린 세션에서 고르기'], ['new', '새 세션 만들기']] as const).map(([k, l]) => (
+                <button key={k} onClick={() => { setTab(k); setStart(k === 'new'); }}
+                  className={clsx('h-8 flex-1 rounded-[8px] text-[13px] font-medium', tab === k ? 'bg-tint text-fg' : 'text-faint hover:text-fg')}>{l}</button>
+              ))}
             </div>
-          </Field>
+            {tab === 'open' ? <SessionPicker list={candidates} pick={pick} setPick={setPick} /> : (
+              <>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['claude', 'codex'] as const).map((a) => {
+                    const info = agents.find((x) => x.agent === a);
+                    return (
+                      <button key={a} onClick={() => setAgent(a)} disabled={info && !info.available}
+                        className={clsx('flex items-center gap-2.5 rounded-ctl border px-3 py-2.5 text-left disabled:opacity-40', agent === a ? 'border-ink bg-surface shadow-soft' : 'border-line hover:bg-tint')}>
+                        <AgentMark agent={a} size={16} />
+                        <span className="text-[13.5px] font-medium">{agentLabel(a)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <Field label="이름"><input value={name} onChange={(e) => setName(e.target.value)} placeholder={`${base}-code`} className={inputCls} /></Field>
+                <Field label="작업 폴더"><input value={cwd} onChange={(e) => setCwd(e.target.value)} className={clsx(inputCls, 'font-mono text-[12.5px]')} /></Field>
+              </>
+            )}
+          </>
         )}
-        {!isLeadEdit && (
-          <Field label="역할" hint="연결선 위에 표시됩니다">
-            <input value={role} onChange={(e) => setRole(e.target.value)} placeholder="예: 코드 작업, 그림 작업, PPT 디자인" className={inputCls} />
-          </Field>
+
+        {(state.mode === 'add' || state.mode === 'edit') && (
+          <>
+            <Field label="역할" hint="연결선 위에 표시됩니다">
+              <input value={role} onChange={(e) => setRole(e.target.value)} placeholder="예: 실험·수치 담당" className={inputCls} />
+            </Field>
+            <Field label="세부 작업" hint="이 에이전트가 계속 참고합니다">
+              <textarea value={task} onChange={(e) => setTask(e.target.value)} rows={6}
+                placeholder="예: [담당] … [경로] … [보고 형식] … [금지] …"
+                className={clsx(inputCls, 'h-auto resize-y py-2 leading-relaxed')} />
+            </Field>
+          </>
         )}
-        <Field label={isLeadEdit ? '팀 목표' : '세부 작업'} hint={isLeadEdit ? undefined : '에이전트가 계속 참고합니다'}>
-          <textarea value={task} onChange={(e) => setTask(e.target.value)} rows={4}
-            placeholder={isLeadEdit ? '예: SocialGaze 논문 완성' : '예: 실험 코드를 정리하고 Figure 3용 결과를 다시 뽑아 줘'}
-            className={clsx(inputCls, 'h-auto resize-none py-2 leading-relaxed')} />
-        </Field>
-        {state.mode === 'new' && (
-          <Field label="작업 폴더">
-            <input value={cwd} onChange={(e) => setCwd(e.target.value)} className={clsx(inputCls, 'font-mono text-[12.5px]')} />
-          </Field>
-        )}
-        {state.mode !== 'edit' && (
-          <label className="flex items-center gap-2 text-[13px] text-muted">
-            <input type="checkbox" checked={start} onChange={(e) => setStart(e.target.checked)} className="size-4 accent-[var(--ink)]" />
-            세부 작업을 바로 시작
+        {state.mode === 'add' && (
+          <label className="flex items-start gap-2 text-[13px] text-muted">
+            <input type="checkbox" checked={start} onChange={(e) => setStart(e.target.checked)} className="mt-0.5 size-4 accent-[var(--ink)]" />
+            <span>세부 작업을 첫 지시로 바로 보내기<br /><span className="text-[12px] text-faint">끄면 역할·작업만 알려 두고, 일은 메인 에이전트가 맡길 때 시작합니다</span></span>
           </label>
         )}
         <div className="flex justify-end gap-2 pt-1">
           <Button variant="ghost" onClick={onClose}>취소</Button>
           <Button variant="ink" disabled={busy || !can} onClick={submit}>
-            {busy && <Loader2 size={14} className="animate-spin" />}{state.mode === 'new' ? '추가' : state.mode === 'link' ? '연결' : '저장'}
+            {busy && <Loader2 size={14} className="animate-spin" />}{state.mode === 'add' ? '추가' : state.mode === 'lead' ? '지정' : '저장'}
           </Button>
         </div>
       </div>

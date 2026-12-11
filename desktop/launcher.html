@@ -46,6 +46,9 @@
   .seg button { border:0; height:28px; background:transparent; color:var(--muted); }
   .seg button.on { background:var(--surface); color:var(--fg); box-shadow:var(--shadow); }
   .hint { font-size:12px; color:var(--faint); line-height:1.55; }
+  .update { display:none; align-items:center; gap:10px; padding:10px 14px; margin:0 0 14px; border:1px solid var(--line); border-radius:12px; background:var(--surface); font-size:13px; }
+  .update b { font-weight:600; }
+  .update .grow { flex:1; }
   .pill { font-size:11px; padding:1px 7px; border-radius:99px; background:var(--tint); color:var(--muted); margin-left:6px; font-weight:500; }
   .dot { display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:5px; }
   code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
@@ -56,6 +59,11 @@
   <div class="brand">
     <svg width="24" height="24" viewBox="0 0 32 32"><rect x="2" y="2" width="28" height="28" rx="8" fill="var(--ink)"/><rect x="8" y="9" width="16" height="3.2" rx="1.6" fill="var(--claude)"/><rect x="8" y="14.4" width="11" height="3.2" rx="1.6" fill="var(--codex)"/><rect x="8" y="19.8" width="14" height="3.2" rx="1.6" fill="var(--ink-fg)" opacity=".55"/></svg>
     AgentDeck <span id="ver" class="pill"></span>
+  </div>
+  <div id="update" class="update">
+    <span class="grow">새 버전 <b id="upVer"></b>이 나왔습니다. <span id="upNote" class="hint"></span></span>
+    <button class="ghost" id="upPage">변경 사항</button>
+    <button class="ink" id="upGo">업데이트 후 다시 시작</button>
   </div>
   <h1>어디서 작업할까요?</h1>
   <p class="sub">서버를 고르면 그 서버의 Claude Code · Codex 세션이 새 창으로 열립니다.</p>
@@ -181,6 +189,30 @@ document.getElementById('add').onsubmit = async (e) => {
 
 api.onStatus(({ id, text }) => { if (text) status[id] = text; else delete status[id]; render(); });
 refresh();
+
+// app updates: compare with the latest GitHub release
+async function checkUpdate() {
+  const v = await api.appVersion().catch(() => null);
+  const box = document.getElementById('update');
+  const newer = v && v.latest && v.latest.split('.').map(Number).join('.') !== v.current && (() => {
+    const a = v.latest.split('.').map((x) => parseInt(x, 10) || 0), b = v.current.split('.').map((x) => parseInt(x, 10) || 0);
+    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+    return false;
+  })();
+  if (!newer) { box.style.display = 'none'; return; }
+  box.style.display = 'flex';
+  document.getElementById('upVer').textContent = 'v' + v.latest;
+  document.getElementById('upNote').textContent = v.canUpdate ? '' : (v.note || '');
+  const go = document.getElementById('upGo');
+  go.style.display = v.canUpdate ? '' : 'none';
+  go.onclick = async () => {
+    go.disabled = true; go.textContent = '내려받는 중…';
+    const r = await api.appUpdate();
+    if (!r.ok) { go.disabled = false; go.textContent = '업데이트 후 다시 시작'; document.getElementById('upNote').textContent = r.error || ''; }
+  };
+  document.getElementById('upPage').onclick = () => api.releasePage();
+}
+checkUpdate();
 </script>
 </body>
 </html>

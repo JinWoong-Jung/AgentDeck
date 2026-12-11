@@ -1,11 +1,15 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { open, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   query, listSessions, getSessionMessages, createSdkMcpServer, tool,
   type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type PermissionResult, type PermissionUpdate,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentInfo, EventBody, ExistingSession, FileDiff, SessionMeta, Question } from '../../../shared/types.js';
+import type { AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, SessionMeta, Question, UsageWindow, VersionInfo } from '../../../shared/types.js';
+import { type BinChoice, npmLatest, pickClaude, run } from '../bins.js';
 import {
   type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer, type TeamApi,
   simpleDiff, toolKindFromName, truncate,
@@ -121,7 +125,7 @@ class ClaudeTranslator {
   hiddenTools = new Set<string>();
   toolNames = new Map<string, { name: string; input: any }>();
 
-  constructor(private emit: (b: EventBody) => void) {}
+  constructor(public emit: (b: EventBody) => void) {}
 
   streamEvent(ev: any, parent: string | null) {
     if (parent) return; // subagent partials are skipped; their final messages are shown
@@ -247,11 +251,15 @@ function teamPrompt(team: TeamApi): string | undefined {
   const me = team.self();
   if (!me) return undefined;
   if (me.isLead) {
-    return `# AgentDeck 팀\n당신은 AgentDeck 팀의 리더 '${me.name}'입니다. 서브에이전트들이 각자 별도 세션에서 일합니다. `
+    const roster = team.members().filter((m) => !m.isLead)
+      .map((m) => `- ${m.name}${m.role ? `: ${m.role}` : ''}`).join('\n');
+    return `# AgentDeck 팀\n당신은 AgentDeck 팀 '${me.teamName}'의 메인 에이전트(리더) '${me.name}'입니다. 서브에이전트들이 각자 별도 세션에서 일합니다.\n`
+      + (me.goal ? `팀 목표:\n${me.goal}\n` : '')
+      + (roster ? `서브에이전트:\n${roster}\n` : '')
       + `agentdeck 도구(team_status, delegate, read_result)로 팀원 상태를 보고 작업을 맡기세요. 각 서브에이전트의 역할에 맞는 일을 맡기고, 받은 결과를 종합하세요. `
       + `"[이름 보고 · …]"로 시작하는 메시지는 서브에이전트가 보낸 결과입니다.`;
   }
-  return `# AgentDeck 팀\n당신은 리더 '${me.leadName}' 아래의 서브에이전트 '${me.name}'입니다.`
+  return `# AgentDeck 팀\n당신은 팀 '${me.teamName}'에서 메인 에이전트 '${me.leadName}' 아래의 서브에이전트 '${me.name}'입니다.`
     + (me.role ? ` 역할: ${me.role}.` : '') + (me.task ? `\n맡은 작업: ${me.task}` : '')
     + `\n리더가 보낸 메시지에는 출처가 표시됩니다. 작업을 마치면 결과를 분명하게 정리해 답하세요(자동으로 리더에게 전달됩니다). 리더에게 따로 알릴 것이 있으면 report_to_lead를 쓰세요.`;
 }
@@ -269,7 +277,7 @@ class ClaudeRuntime implements AgentRuntime {
   /** true only when an API key pays per token; with a claude.ai subscription the SDK's dollar figure is just an estimate */
   private apiBilled = false;
 
-  constructor(private meta: SessionMeta, private sink: AgentSink, private bin?: string) {
+  constructor(private meta: SessionMeta, private sink: AgentSink, private bin?: string, private onRateLimit?: () => void) {
     this.tr = new ClaudeTranslator((b) => this.sink.emit(b));
   }
 
@@ -343,6 +351,9 @@ class ClaudeRuntime implements AgentRuntime {
         } else if (m.subtype === 'local_command_output') {
           this.sink.emit({ kind: 'info', text: String(m.content ?? m.output ?? '') });
         }
+        break;
+      case 'rate_limit_event':
+        this.onRateLimit?.();
         break;
       case 'stream_event':
         this.beginTurn();
@@ -463,6 +474,8 @@ class ClaudeRuntime implements AgentRuntime {
     if (this.running) this.restartAfterTurn = true; else this.stopQuery();
   }
 
+  reload() { this.teamChanged(); }
+
   private stopQuery() {
     const q = this.q;
     this.q = null;
@@ -533,7 +546,21 @@ class ClaudeRuntime implements AgentRuntime {
 export class ClaudeDriver implements AgentDriver {
   kind = 'claude' as const;
   private cachedModels: AgentInfo['models'] | null = null;
-  constructor(private bin?: string) {}
+  private choice: BinChoice = { source: 'bundled' };
+  private usageCache: { at: number; value: AgentUsage } | null = null;
+  private usageInflight: Promise<AgentUsage> | null = null;
+  private usageStale = false;
+  /** per transcript: a translator that remembers tool calls across reads */
+  private followers = new Map<string, ClaudeTranslator>();
+  constructor(private configured?: string) {}
+
+  /** pick the binary (again, e.g. after an update) */
+  async refresh() {
+    this.choice = await pickClaude(this.configured);
+    console.log(`[claude] ${this.choice.source === 'bundled' ? 'SDK에 포함된' : this.choice.bin} claude ${this.choice.version ?? ''}`.trim());
+  }
+
+  private get bin() { return this.choice.bin; }
 
   async info(): Promise<AgentInfo> {
     if (this.bin && !existsSync(this.bin)) {
@@ -543,14 +570,14 @@ export class ClaudeDriver implements AgentDriver {
       };
     }
     return {
-      agent: 'claude', available: true,
+      agent: 'claude', available: true, version: this.choice.version,
       models: this.cachedModels ?? FALLBACK_MODELS,
       modes: MODES, defaultMode: 'default',
     };
   }
 
   create(meta: SessionMeta, sink: AgentSink): AgentRuntime {
-    return new ClaudeRuntime(meta, sink, this.bin);
+    return new ClaudeRuntime(meta, sink, this.bin, () => { this.usageStale = true; });
   }
 
   async listExisting(cwd?: string): Promise<ExistingSession[]> {
@@ -579,6 +606,136 @@ export class ClaudeDriver implements AgentDriver {
     }
     return out;
   }
+
+  // ---------- following a transcript written by a terminal session ----------
+
+  async transcriptPath(id: string, cwd: string): Promise<string | null> {
+    const root = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects');
+    const guess = join(root, cwd.replace(/[^a-zA-Z0-9]/g, '-'), `${id}.jsonl`);
+    if (existsSync(guess)) return guess;
+    try {
+      for (const d of readdirSync(root)) {
+        const p = join(root, d, `${id}.jsonl`);
+        if (existsSync(p)) return p;
+      }
+    } catch { /* no projects dir */ }
+    return null;
+  }
+
+  async readTranscript(id: string, cwd: string, cursor?: string): Promise<{ events: EventBody[]; cursor: string }> {
+    const path = await this.transcriptPath(id, cwd);
+    if (!path) throw new Error('transcript not found');
+    const size = (await stat(path)).size;
+    const from = cursor === undefined ? size : Number(cursor);
+    // the file was replaced or truncated: start following from its end
+    if (!Number.isFinite(from) || from > size) return { events: [], cursor: String(size) };
+    if (from === size) return { events: [], cursor: String(size) };
+    const fh = await open(path, 'r');
+    let buf: Buffer;
+    try {
+      buf = Buffer.alloc(Math.min(size - from, 64 * 1024 * 1024));
+      await fh.read(buf, 0, buf.length, from);
+    } finally { await fh.close(); }
+    // only whole lines; a line still being written is read next time
+    const end = buf.lastIndexOf(0x0a);
+    if (end < 0) return { events: [], cursor: String(from) };
+    const out: EventBody[] = [];
+    let tr = this.followers.get(id);
+    if (!tr) { tr = new ClaudeTranslator(() => {}); this.followers.set(id, tr); }
+    const sink = (b: EventBody) => out.push(b);
+    tr.emit = sink;
+    for (const line of buf.subarray(0, end).toString('utf8').split('\n')) {
+      if (!line.trim()) continue;
+      let e: any;
+      try { e = JSON.parse(line); } catch { continue; }
+      if (e.isSidechain || e.isMeta || e.isCompactSummary) continue;
+      if (e.type === 'assistant' && e.message) {
+        tr.assistant(e, null);
+      } else if (e.type === 'user' && e.message) {
+        const c = e.message.content;
+        if (Array.isArray(c) && c.some((b: any) => b?.type === 'tool_result')) {
+          tr.user({ ...e, tool_use_result: e.toolUseResult });
+        } else {
+          const t = textOf(c);
+          if (t && !t.startsWith('<')) out.push({ kind: 'user_message', text: t });
+        }
+      }
+    }
+    return { events: out, cursor: String(from + end + 1) };
+  }
+
+  // ---------- plan usage ----------
+
+  async usage(): Promise<AgentUsage> {
+    const fresh = this.usageCache && Date.now() - this.usageCache.at < (this.usageStale ? 30_000 : 180_000);
+    if (fresh) return this.usageCache!.value;
+    if (!this.usageInflight) {
+      this.usageInflight = this.fetchUsage()
+        .then((value) => { this.usageCache = { at: Date.now(), value }; this.usageStale = false; return value; })
+        .finally(() => { this.usageInflight = null; });
+    }
+    return this.usageInflight;
+  }
+
+  /** ask a short-lived CLI for the /usage numbers; no prompt is sent, so no tokens are used */
+  private async fetchUsage(): Promise<AgentUsage> {
+    const base: AgentUsage = { agent: 'claude', windows: [], updatedAt: Date.now() };
+    const input = new InputQueue();
+    let q: Query | null = null;
+    try {
+      q = query({
+        prompt: input,
+        options: { cwd: homedir(), settingSources: [], persistSession: false, pathToClaudeCodeExecutable: this.bin } as any,
+      });
+      let timer: NodeJS.Timeout | undefined;
+      const r: any = await Promise.race([
+        (q as any).usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }),
+        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('사용량 조회 시간 초과')), 40_000); }),
+      ]).finally(() => clearTimeout(timer));
+      if (!r?.rate_limits_available || !r.rate_limits) {
+        return { ...base, plan: r?.subscription_type ?? undefined, error: 'claude.ai 요금제로 로그인한 경우에만 표시됩니다' };
+      }
+      const rl = r.rate_limits;
+      const win = (label: string, w: any): UsageWindow | null => w ? {
+        label, usedPercent: w.utilization_precise ?? w.utilization ?? null, resetsAt: w.resets_at ? Date.parse(w.resets_at) : null,
+      } : null;
+      const windows = [
+        win('5시간', rl.five_hour), win('주간', rl.seven_day),
+        win('주간 · Opus', rl.seven_day_opus), win('주간 · Sonnet', rl.seven_day_sonnet),
+        ...(rl.model_scoped ?? []).map((m: any) => win(`주간 · ${m.display_name}`, m)),
+      ].filter((w): w is UsageWindow => !!w && w.usedPercent != null);
+      return { ...base, plan: r.subscription_type ?? undefined, windows };
+    } catch (e: any) {
+      return { ...base, error: String(e?.message ?? e) };
+    } finally {
+      input.end();
+      try { q?.close(); } catch { /* ignore */ }
+    }
+  }
+
+  // ---------- versions ----------
+
+  async version(): Promise<VersionInfo> {
+    const latest = await npmLatest('@anthropic-ai/claude-code');
+    const c = this.choice;
+    return {
+      current: c.version ?? '?', latest, source: c.source === 'bundled' ? 'AgentDeck에 포함' : c.bin,
+      canUpdate: c.source !== 'bundled' && !!c.bin,
+      note: c.source === 'bundled'
+        ? '서버에 claude CLI를 설치하면(curl -fsSL https://claude.ai/install.sh | bash) 그 버전을 쓰고, CLI가 스스로 업데이트됩니다'
+        : c.source === 'config' ? 'config.json의 claudeBin을 쓰는 중' : 'claude CLI가 스스로 업데이트되면 새 세션부터 바로 적용됩니다',
+    };
+  }
+
+  async update(): Promise<string> {
+    if (this.choice.source === 'bundled' || !this.bin) throw new Error('서버에 설치된 claude CLI가 없습니다');
+    const r = await run(this.bin, ['update'], { timeout: 5 * 60_000 });
+    await this.refresh();
+    if (r.code !== 0) throw new Error(r.out || 'claude update 실패');
+    return r.out;
+  }
+
+  restart() { this.refresh().catch(() => {}); }
 
   shutdown() {}
 }

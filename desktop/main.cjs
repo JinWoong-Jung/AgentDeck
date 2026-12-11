@@ -122,6 +122,7 @@ async function startLocal() {
     ELECTRON_RUN_AS_NODE: '1',
     AGENTDECK_PORT: String(port),
     AGENTDECK_HOST: '127.0.0.1',
+    AGENTDECK_DESKTOP: '1',
     // use the Mac's own CLIs: the app does not ship the large per-platform binaries
     CLAUDE_BIN: which('claude') || '/nonexistent/claude',
     CODEX_BIN: which('codex') || '/nonexistent/codex',
@@ -283,6 +284,98 @@ function guard(fn) {
     return fn(...args);
   };
 }
+
+// ---------- app updates from GitHub releases ----------
+// The windows show web pages served by AgentDeck servers, so most changes arrive by updating the server.
+// The app itself (launcher, SSH tunnels, bundled local server) updates here: download the release zip,
+// swap the .app bundle after quitting, and start again.
+const REPO = 'JinWoong-Jung/AgentDeck';
+let releaseCache = null;
+
+function newerThan(a, b) {
+  const pa = String(a || '').split('.').map((x) => parseInt(x, 10) || 0);
+  const pb = String(b || '').split('.').map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+  return false;
+}
+
+async function latestRelease() {
+  if (releaseCache && Date.now() - releaseCache.at < 10 * 60_000) return releaseCache.value;
+  const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
+    headers: { accept: 'application/vnd.github+json', 'user-agent': 'AgentDeck-desktop' }, signal: AbortSignal.timeout(10000),
+  });
+  if (!r.ok) throw new Error(`GitHub 응답 ${r.status}`);
+  const j = await r.json();
+  const zip = (j.assets || []).find((a) => /mac-arm64\.zip$/.test(a.name));
+  const value = { version: String(j.tag_name || '').replace(/^v/, ''), zip: zip && zip.browser_download_url, page: j.html_url };
+  releaseCache = { at: Date.now(), value };
+  return value;
+}
+
+/** the .app bundle this process runs from, or null in development */
+function appBundle() {
+  const b = path.resolve(process.execPath, '..', '..', '..');
+  return app.isPackaged && b.endsWith('.app') ? b : null;
+}
+
+async function appVersion() {
+  const current = app.getVersion();
+  try {
+    const l = await latestRelease();
+    const bundle = appBundle();
+    let note;
+    if (!bundle) note = '개발 모드에서는 업데이트하지 않습니다';
+    else { try { fs.accessSync(path.dirname(bundle), fs.constants.W_OK); } catch { note = `${path.dirname(bundle)}에 쓸 권한이 없어 직접 내려받아야 합니다`; } }
+    return { current, latest: l.version, canUpdate: !!bundle && !note && !!l.zip && newerThan(l.version, current), note };
+  } catch (e) {
+    return { current, canUpdate: false, note: `최신 버전을 확인하지 못했습니다 (${e.message})` };
+  }
+}
+
+let updating = false;
+async function appUpdate() {
+  if (updating) return { ok: false, error: '이미 업데이트 중입니다' };
+  const bundle = appBundle();
+  if (!bundle) return { ok: false, error: '개발 모드에서는 업데이트하지 않습니다' };
+  updating = true;
+  try {
+    const l = await latestRelease();
+    if (!l.zip) throw new Error('릴리스에 Mac 앱 zip이 없습니다');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-update-'));
+    const zipFile = path.join(tmp, 'app.zip');
+    const r = await fetch(l.zip, { headers: { 'user-agent': 'AgentDeck-desktop' } });
+    if (!r.ok || !r.body) throw new Error(`내려받기 실패 (${r.status})`);
+    const { Readable } = require('node:stream');
+    const { pipeline } = require('node:stream/promises');
+    await pipeline(Readable.fromWeb(r.body), fs.createWriteStream(zipFile));
+    const outDir = path.join(tmp, 'x');
+    await new Promise((res, rej) => execFile('ditto', ['-x', '-k', zipFile, outDir], (err) => (err ? rej(err) : res())));
+    const name = fs.readdirSync(outDir).find((n) => n.endsWith('.app'));
+    if (!name) throw new Error('zip 안에 앱이 없습니다');
+    const fresh = path.join(outDir, name);
+    try { execFileSync('xattr', ['-dr', 'com.apple.quarantine', fresh]); } catch { /* not set */ }
+    // swap the bundle once this process has exited, then start the new app
+    const script = path.join(tmp, 'swap.sh');
+    fs.writeFileSync(script, [
+      '#!/bin/bash',
+      `while kill -0 ${process.pid} 2>/dev/null; do sleep 0.3; done`,
+      `rm -rf ${shq(bundle + '.old')}`,
+      `mv ${shq(bundle)} ${shq(bundle + '.old')} && mv ${shq(fresh)} ${shq(bundle)} && rm -rf ${shq(bundle + '.old')} || mv ${shq(bundle + '.old')} ${shq(bundle)}`,
+      `open ${shq(bundle)}`,
+      `rm -rf ${shq(tmp)}`,
+    ].join('\n'), { mode: 0o755 });
+    spawn('/bin/bash', [script], { detached: true, stdio: 'ignore' }).unref();
+    setTimeout(() => app.quit(), 300);
+    return { ok: true };
+  } catch (e) {
+    updating = false;
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+}
+
+ipcMain.handle('app:version', () => appVersion());
+ipcMain.handle('app:update', () => appUpdate());
+ipcMain.handle('app:releasePage', async () => { try { shell.openExternal((await latestRelease()).page); } catch { shell.openExternal(`https://github.com/${REPO}/releases/latest`); } });
 
 ipcMain.handle('server:reconnect', async (e) => {
   for (const [id, c] of conns) {
