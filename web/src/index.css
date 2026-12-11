@@ -173,3 +173,17 @@ textarea:focus-visible, input:focus-visible { outline: none; }
 .diff-add { background: var(--add); color: var(--add-fg); }
 .diff-del { background: var(--del); color: var(--del-fg); }
 .diff-hunk { color: var(--fg-faint); background: var(--bg-tint); }
+
+/* ---------- team view ---------- */
+.team-grid {
+  background-color: var(--bg);
+  background-image: radial-gradient(color-mix(in oklab, var(--border-strong) 70%, transparent) 1px, transparent 1.2px);
+  background-size: 22px 22px;
+}
+.edge-flow { stroke-dasharray: 7 9; animation: edge-flow 0.9s linear infinite; }
+.edge-wait { stroke-dasharray: 3 6; animation: edge-flow 2.4s linear infinite; }
+@keyframes edge-flow { to { stroke-dashoffset: -16; } }
+.pulse-travel { animation: pulse-fade 1.6s ease-out forwards; }
+@keyframes pulse-fade { 0%, 70% { opacity: 1; } 100% { opacity: 0; } }
+.node-glow { box-shadow: 0 0 0 4px color-mix(in oklab, var(--glow) 12%, transparent), 0 10px 30px -12px color-mix(in oklab, var(--glow) 45%, transparent); }
+@media (prefers-reduced-motion: reduce) { .edge-flow, .edge-wait { animation: none; } }

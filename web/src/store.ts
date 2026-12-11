@@ -189,7 +189,7 @@ function desktopNotify(prev: SessionMeta | undefined, next: SessionMeta) {
   if (!body) return;
   const show = () => {
     const n = new Notification(next.title || 'AgentDeck', { body, tag: next.id, silent: false });
-    n.onclick = () => { window.focus(); history.pushState(null, '', `/s/${next.id}`); dispatchEvent(new PopStateEvent('popstate')); };
+    n.onclick = () => { window.focus(); goSession(next.id); };
   };
   if (Notification.permission === 'granted') show();
   else if (Notification.permission === 'default') Notification.requestPermission().then((p) => p === 'granted' && show());
@@ -220,14 +220,33 @@ function omit<T extends Record<string, unknown>>(o: T, k: string): T {
   const c = { ...o }; delete c[k]; return c;
 }
 
+function subscribe(id: string) {
+  if (subscribed.has(id)) return;
+  subscribed.add(id);
+  const evs = get().data[id]?.events;
+  wsSend({ t: 'subscribe', sessionId: id, afterSeq: evs?.length ? evs[evs.length - 1].seq : 0 });
+}
+
+/** extra subscriptions (e.g. the team view follows every member) */
+const watched = new Map<string, number>();
+export function watchSessions(ids: string[]): () => void {
+  for (const id of ids) { watched.set(id, (watched.get(id) ?? 0) + 1); subscribe(id); }
+  return () => {
+    for (const id of ids) {
+      const n = (watched.get(id) ?? 1) - 1;
+      if (n > 0) { watched.set(id, n); continue; }
+      watched.delete(id);
+      if (id !== get().currentId && subscribed.delete(id)) wsSend({ t: 'unsubscribe', sessionId: id });
+    }
+  };
+}
+
 export function openSession(id: string | null) {
   const prev = get().currentId;
-  if (prev && prev !== id) { wsSend({ t: 'unsubscribe', sessionId: prev }); subscribed.delete(prev); }
+  if (prev && prev !== id && !watched.has(prev)) { wsSend({ t: 'unsubscribe', sessionId: prev }); subscribed.delete(prev); }
   set({ currentId: id });
   if (id) {
-    subscribed.add(id);
-    const evs = get().data[id]?.events;
-    wsSend({ t: 'subscribe', sessionId: id, afterSeq: evs?.length ? evs[evs.length - 1].seq : 0 });
+    subscribe(id);
     if (get().sessions[id]?.unread) wsSend({ t: 'mark_read', sessionId: id });
   }
   reportFocus();
@@ -246,6 +265,10 @@ export const actions = {
   async rename(id: string, title: string) { await api(`/api/sessions/${id}`, { method: 'PATCH', json: { title } }); },
   async archive(id: string, archived: boolean) { await api(`/api/sessions/${id}`, { method: 'PATCH', json: { archived } }); },
   async remove(id: string) { await api(`/api/sessions/${id}`, { method: 'DELETE' }); },
+  async setTeam(id: string, p: { parentId?: string | null; role?: string; task?: string }) {
+    await api(`/api/sessions/${id}`, { method: 'PATCH', json: p });
+  },
+  async forward(from: string, to: string) { await api(`/api/sessions/${from}/forward`, { json: { to } }); },
 };
 
 export async function uploadImage(file: File | Blob): Promise<string> {
@@ -288,4 +311,10 @@ export async function disablePush() {
   const reg = await navigator.serviceWorker.getRegistration();
   const sub = await reg?.pushManager.getSubscription();
   if (sub) { await api('/api/push/unsubscribe', { json: { endpoint: sub.endpoint } }); await sub.unsubscribe(); }
+}
+
+/** navigate to a session from anywhere (App listens to popstate) */
+export function goSession(id: string) {
+  if (location.pathname !== `/s/${id}`) history.pushState(null, '', `/s/${id}`);
+  dispatchEvent(new PopStateEvent('popstate'));
 }

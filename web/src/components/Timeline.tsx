@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import clsx from 'clsx';
-import { Brain, ChevronRight, CircleCheck, CircleX, CircleSlash, Info, AlertTriangle, ListChecks, Circle, CircleDot } from 'lucide-react';
+import { Brain, ChevronRight, CircleCheck, CircleX, CircleSlash, Info, AlertTriangle, ListChecks, Circle, CircleDot, Network } from 'lucide-react';
 import type { EventBody, SessionMeta, TimelineEvent } from '../../../shared/types';
-import type { LiveEvent } from '../store';
+import { goSession, type LiveEvent } from '../store';
 import { Markdown } from './Markdown';
 import { ToolCard, ToolGroup, type ToolBlock, type ChildBlock } from './ToolCard';
 import { PermissionCard } from './PermissionCard';
@@ -219,7 +219,7 @@ export function Timeline({ session, events, live }: { session: SessionMeta; even
                       ))}
                     </div>
                   ) : null}
-                  {b.ev.text && (
+                  {b.ev.text && b.ev.from ? <TeamMessage from={b.ev.from} text={b.ev.text} /> : b.ev.text && (
                     <div className="whitespace-pre-wrap break-words rounded-[16px] rounded-br-[6px] bg-tint px-3.5 py-2.5 text-[14.5px]">{b.ev.text}</div>
                   )}
                   {b.queued && <div className="text-right text-[11.5px] text-faint">대기 중 · 현재 작업이 끝나면 전달됩니다</div>}
@@ -251,6 +251,29 @@ export function Timeline({ session, events, live }: { session: SessionMeta; even
         }
       })}
       {running && !waiting && !streamingTail && <Working since={lastTurnStart?.kind === 'turn_start' ? lastTurnStart.ts : undefined} />}
+    </div>
+  );
+}
+
+/** a message another agent of the team sent (a hand-off from the lead, or a report back) */
+function TeamMessage({ from, text }: { from: { id: string; name: string }; text: string }) {
+  const [open, setOpen] = useState(false);
+  // "[name 보고 · 완료]" headers become a tag next to the sender
+  const m = text.match(/^\[[^\]\n]*?(보고|결과)(?: · ([^\]\n]+))?\]\s*/);
+  const tag = m ? (m[2] ? `${m[1]} · ${m[2]}` : m[1]) : '';
+  if (m) text = text.slice(m[0].length);
+  const long = text.length > 700;
+  return (
+    <div className="rounded-[16px] rounded-br-[6px] border border-line bg-surface px-3.5 py-2.5 shadow-soft">
+      <button onClick={() => goSession(from.id)} className="mb-1 flex items-center gap-1.5 text-[11.5px] font-semibold text-muted hover:text-fg">
+        <Network size={12} /> {from.name}
+        {tag && <span className="rounded-full bg-tint px-1.5 py-px font-medium text-faint">{tag}</span>}
+      </button>
+      <div className={clsx('relative text-[14px]', long && !open && 'max-h-[220px] overflow-hidden')}>
+        <Markdown text={text} />
+        {long && !open && <div className="absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-surface" />}
+      </div>
+      {long && <button onClick={() => setOpen((o) => !o)} className="mt-1 text-[12px] text-faint hover:text-fg">{open ? '접기' : '전체 보기'}</button>}
     </div>
   );
 }

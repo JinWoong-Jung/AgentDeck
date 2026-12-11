@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import clsx from 'clsx';
-import { Plus, Settings, Archive, Search, WifiOff } from 'lucide-react';
+import { Plus, Settings, Archive, Search, WifiOff, Network, CornerDownRight } from 'lucide-react';
 import type { AgentKind, SessionMeta } from '../../../shared/types';
 import { useStore } from '../store';
 import { AgentMark, StatusDot, basename, relTime, stateText } from './ui';
@@ -20,6 +20,8 @@ export function Logo() {
 }
 
 function Row({ s, active, onOpen }: { s: SessionMeta; active: boolean; onOpen: (id: string) => void }) {
+  const lead = useStore((st) => (s.parentId ? st.sessions[s.parentId] : undefined));
+  const team = useStore((st) => Object.values(st.sessions).filter((x) => x.parentId === s.id && !x.archived).length);
   return (
     <button onClick={() => onOpen(s.id)}
       className={clsx('group flex w-full items-start gap-2.5 rounded-ctl px-2.5 py-2 text-left transition-colors',
@@ -31,7 +33,9 @@ function Row({ s, active, onOpen }: { s: SessionMeta; active: boolean; onOpen: (
           <StatusDot s={s} className="size-1.5" />
           <span className={clsx(s.pending ? 'text-warn' : s.state === 'running' && 'text-ok')}>{stateText(s)}</span>
           <span>·</span>
-          <span className="truncate">{basename(s.cwd)}</span>
+          {lead ? <span className="flex min-w-0 items-center gap-0.5 truncate" title={`${lead.title} 팀의 서브에이전트`}><CornerDownRight size={11} className="shrink-0" /><span className="truncate">{lead.title}</span></span>
+            : team ? <span className="flex items-center gap-0.5 font-medium text-muted" title="팀 리더"><Network size={11} />팀 {team + 1}</span>
+            : <span className="truncate">{basename(s.cwd)}</span>}
           <span className="ml-auto shrink-0">{relTime(s.updatedAt)}</span>
         </span>
       </span>
