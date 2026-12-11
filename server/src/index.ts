@@ -312,6 +312,17 @@ wss.on('connection', (ws) => {
   });
 });
 
+server.on('error', (e: NodeJS.ErrnoException) => {
+  if (e.code === 'EADDRINUSE') {
+    console.error(`\n  ${cfg.host}:${cfg.port} 포트를 이미 다른 프로그램이 쓰고 있습니다.`);
+    console.error(`  - AgentDeck이 이미 켜져 있다면 그대로 쓰면 됩니다. 확인: ss -ltnp | grep ${cfg.port}`);
+    console.error(`  - 기존 AgentDeck을 끄려면: pkill -f server/dist/server/src/index.js`);
+    console.error(`  - 다른 포트를 쓰려면 ${cfg.dataDir}/config.json 의 "port" 값을 바꾸세요.\n`);
+    process.exit(1);
+  }
+  throw e;
+});
+
 server.listen(cfg.port, cfg.host, () => {
   const base = `http://${cfg.host === '0.0.0.0' ? 'localhost' : cfg.host}:${cfg.port}`;
   console.log(`\n  AgentDeck ${VERSION} listening on ${base}`);
