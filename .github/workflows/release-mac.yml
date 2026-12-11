@@ -1,0 +1,48 @@
+name: Release macOS app
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build server and web
+        run: |
+          npm ci
+          npm ci --prefix web
+          npm run build
+
+      - name: Build app
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run dist
+          codesign --verify --deep --verbose=2 release/mac-arm64/AgentDeck.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AgentDeck-mac-arm64
+          path: |
+            desktop/release/*.dmg
+            desktop/release/*.zip
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "AgentDeck $tag" --notes "macOS (Apple Silicon) 앱입니다. 설치 방법은 README를 참고하세요."
+          gh release upload "$tag" desktop/release/*.dmg desktop/release/*.zip --clobber

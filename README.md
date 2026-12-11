@@ -29,6 +29,31 @@ claude.ai/code처럼 세션을 만들고, 진행 상황을 실시간으로 보�
 - 휴대폰 홈 화면 앱(PWA)과 **푸시 알림**(승인 요청, 작업 완료)
 - 라이트/다크 테마
 
+## Mac 앱 (Apple Silicon)
+
+웹과 똑같은 화면을 Mac 앱으로도 쓸 수 있습니다. [Releases](https://github.com/JinWoong-Jung/AgentDeck/releases/latest)에서 `AgentDeck-…-mac-arm64.dmg`를 받아 응용 프로그램 폴더로 옮기세요.
+
+앱을 열면 서버 목록이 나옵니다.
+
+- **이 Mac**: Mac에 설치된 `claude`, `codex`로 바로 작업합니다. 앱 안에 AgentDeck 서버가 들어 있습니다.
+- **SSH 서버**: `~/.ssh/config`의 호스트를 고르면 앱이 SSH 터널을 열고 서버의 토큰으로 자동 로그인합니다. Tailscale 없이도 됩니다. 서버에 AgentDeck을 설치해 두어야 하고(아래 [설치](#설치)), 비밀번호 없이 키로 접속돼야 합니다. AgentDeck이 꺼져 있으면 "원격에서 시작" 버튼으로 켤 수 있습니다.
+- **URL**: `https://<서버>.<tailnet>.ts.net`처럼 이미 웹으로 접속하는 주소를 열어 둡니다.
+
+서버마다 창과 로그인 상태가 따로 관리됩니다. 승인 요청이나 작업 완료는 macOS 알림으로 옵니다. 서버 목록은 메뉴 막대의 **AgentDeck → 서버 목록**(⌘⇧L)에서 다시 열 수 있습니다.
+
+앱이 Apple 공증을 받지 않아서 처음 열 때 "손상되었거나 확인할 수 없는 개발자" 경고가 뜹니다. 아래 명령을 한 번 실행하거나, 시스템 설정 → 개인정보 보호 및 보안에서 "그래도 열기"를 누르세요.
+
+```bash
+xattr -dr com.apple.quarantine /Applications/AgentDeck.app
+```
+
+직접 빌드하려면 Mac에서 다음을 실행합니다(`desktop/release/`에 dmg가 생깁니다).
+
+```bash
+npm install && (cd web && npm install) && npm run build
+cd desktop && npm install && npm run dist
+```
+
 ## 요구 사항
 
 - Linux 서버, Node.js 20 이상, git
@@ -134,6 +159,7 @@ server/src/
   adapters/fake.ts        개발용 가짜 에이전트 (AGENTDECK_FAKE_AGENTS=1)
   push.ts, fsapi.ts       웹 푸시, 폴더·파일·git API
 web/src/                  React + Tailwind 프런트엔드
+desktop/                  Mac 앱 (Electron): 서버 목록, SSH 터널, 내장 서버
 ```
 
 새 에이전트를 붙이려면 `AgentDriver` 인터페이스(`server/src/adapters/base.ts`)를 구현하면 됩니다.
