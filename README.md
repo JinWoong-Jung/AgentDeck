@@ -1,6 +1,13 @@
 # AgentDeck
 
-내 서버에서 도는 **Claude Code**와 **Codex**를 브라우저·휴대폰에서 함께 쓰는 자체 호스팅 웹 UI입니다.
+내 서버에서 도는 **Claude Code**와 **Codex**를 Mac 앱·브라우저·휴대폰에서 함께 쓰는 도구입니다.
+
+<p>
+  <a href="https://github.com/JinWoong-Jung/AgentDeck/releases/latest/download/AgentDeck-mac-arm64.dmg"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/download-dark.svg"><img src="docs/download-light.svg" alt="Mac 앱 다운로드" height="56"></picture></a>
+  &nbsp;
+  <a href="#웹에서-쓰기"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/web-dark.svg"><img src="docs/web-light.svg" alt="웹에서 쓰기" height="56"></picture></a>
+</p>
+
 claude.ai/code처럼 세션을 만들고, 진행 상황을 실시간으로 보고, 명령 실행·파일 수정을 승인할 수 있습니다. 차이점은 에이전트를 **Claude Code와 Codex 중에서 고를 수 있다**는 것입니다.
 
 ```
@@ -31,7 +38,7 @@ claude.ai/code처럼 세션을 만들고, 진행 상황을 실시간으로 보�
 
 ## Mac 앱 (Apple Silicon)
 
-웹과 똑같은 화면을 Mac 앱으로도 쓸 수 있습니다. [Releases](https://github.com/JinWoong-Jung/AgentDeck/releases/latest)에서 `AgentDeck-…-mac-arm64.dmg`를 받아 응용 프로그램 폴더로 옮기세요.
+웹과 똑같은 화면을 Mac 앱으로도 쓸 수 있습니다. [여기](https://github.com/JinWoong-Jung/AgentDeck/releases/latest/download/AgentDeck-mac-arm64.dmg)를 눌러 `AgentDeck-mac-arm64.dmg`를 받고, 열어서 AgentDeck을 응용 프로그램 폴더로 끌어다 놓으세요.
 
 앱을 열면 서버 목록이 나옵니다.
 
@@ -54,7 +61,15 @@ npm install && (cd web && npm install) && npm run build
 cd desktop && npm install && npm run dist
 ```
 
-## 요구 사항
+## 웹에서 쓰기
+
+서버에 AgentDeck을 설치해 두면 브라우저와 휴대폰에서 바로 접속할 수 있습니다. 요약하면 세 단계입니다.
+
+1. 서버에 설치: `git clone` → `npm install` → `npm run build` ([설치](#설치))
+2. 서버에서 실행: `npm start` → 로그인 링크가 출력됩니다 ([실행](#실행))
+3. 접속: `sudo tailscale serve --bg 8787` 후 `https://<서버>.<tailnet>.ts.net/login?token=…`을 한 번 열기 ([Tailscale](#tailscale로-외부에서-접속하기)). Tailscale이 없으면 노트북에서 `ssh -L 8787:127.0.0.1:8787 <서버>` 후 `http://localhost:8787/login?token=…`
+
+### 요구 사항
 
 - Linux 서버, Node.js 20 이상, git
 - 서버에 로그인된 Claude Code: `claude` 실행 후 `/login`, 또는 `ANTHROPIC_API_KEY` 설정
@@ -64,7 +79,7 @@ cd desktop && npm install && npm run dist
 
 Claude Agent SDK와 Codex CLI는 `package.json`에 버전을 고정해 함께 설치됩니다. 서버에 이미 설치된 바이너리를 쓰려면 `CLAUDE_BIN`, `CODEX_BIN`을 지정하세요.
 
-## 설치
+### 설치
 
 ```bash
 git clone https://github.com/JinWoong-Jung/AgentDeck.git ~/AgentDeck
@@ -74,7 +89,7 @@ npm install
 npm run build
 ```
 
-## 실행
+### 실행
 
 ```bash
 AGENTDECK_CWD=~/projects npm start
@@ -89,7 +104,7 @@ login    : http://127.0.0.1:8787/login?token=…
 
 토큰은 `~/.agentdeck/config.json`에 저장됩니다.
 
-## Tailscale로 외부에서 접속하기
+### Tailscale로 외부에서 접속하기
 
 AgentDeck은 기본적으로 `127.0.0.1`에서만 열립니다. 바깥에서는 Tailscale이 HTTPS로 대신 열어 줍니다.
 
@@ -110,7 +125,7 @@ https://<서버이름>.<tailnet>.ts.net/login?token=<토큰>
 > ⚠️ 이 웹은 서버의 셸 권한을 그대로 가집니다. `tailscale funnel`(공개 인터넷)로 열지 마세요.
 > 연구실 서버처럼 여러 사람이 쓰는 서버라면, 토큰이 있어야만 접속되므로 `config.json`이 남에게 보이지 않게 두세요(파일 권한은 600으로 만들어집니다).
 
-## 항상 켜 두기 (systemd)
+### 항상 켜 두기 (systemd)
 
 ```bash
 mkdir -p ~/.config/systemd/user

@@ -25,7 +25,7 @@
   "build": {
     "appId": "io.github.jinwoongjung.agentdeck",
     "productName": "AgentDeck",
-    "artifactName": "AgentDeck-${version}-mac-${arch}.${ext}",
+    "artifactName": "AgentDeck-mac-${arch}.${ext}",
     "asar": false,
     "directories": { "output": "release", "buildResources": "build" },
     "files": [
