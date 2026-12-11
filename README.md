@@ -79,11 +79,9 @@ AgentDeck은 세션마다 Claude(`~/.claude/projects/…/<id>.jsonl`)와 Codex(r
 
 서버마다 창과 로그인 상태가 따로 관리됩니다. 승인 요청이나 작업 완료는 macOS 알림으로 옵니다. 서버 목록은 메뉴 막대의 **AgentDeck → 서버 목록**(⌘⇧L)에서 다시 열 수 있습니다.
 
-앱이 Apple 공증을 받지 않아서 처음 열 때 "손상되었거나 확인할 수 없는 개발자" 경고가 뜹니다. 아래 명령을 한 번 실행하거나, 시스템 설정 → 개인정보 보호 및 보안에서 "그래도 열기"를 누르세요.
+앱이 Apple 공증을 받지 않아서 처음 열 때 "'AgentDeck'을(를) 열지 않음" 경고가 뜹니다. "완료"를 누른 뒤 시스템 설정 → 개인정보 보호 및 보안 맨 아래에서 **그래도 열기**를 누르세요. 처음 설치할 때 한 번만 하면 됩니다.
 
-```bash
-xattr -dr com.apple.quarantine /Applications/AgentDeck.app
-```
+터미널에서 `xattr -dr com.apple.quarantine /Applications/AgentDeck.app`를 쓰려면 먼저 시스템 설정 → 개인정보 보호 및 보안 → **앱 관리**에서 터미널을 켜야 합니다(켜지 않으면 `Operation not permitted`가 납니다). 앱 안에서 업데이트할 때 같은 이유로 막히면 앱이 알려 주니, 앱 관리에서 AgentDeck을 켜 주세요.
 
 직접 빌드하려면 Mac에서 다음을 실행합니다(`desktop/release/`에 dmg가 생깁니다).
 
