@@ -73,6 +73,35 @@ function Login() {
   const [token, setToken] = useState('');
   const [err, setErr] = useState(new URLSearchParams(location.search).get('login') === 'failed' ? '링크의 토큰이 올바르지 않습니다' : '');
   const [busy, setBusy] = useState(false);
+  const app = (window as any).agentdeck as { reconnect?: () => Promise<{ ok: boolean; error?: string }> } | undefined;
+
+  // inside the Mac app the app itself knows the token (it reads it over SSH): sign in again on its own
+  async function reconnect() {
+    if (!app?.reconnect) return;
+    setBusy(true); setErr('');
+    sessionStorage.setItem('reauth-at', String(Date.now()));
+    const r = await app.reconnect().catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+    if (!r.ok) { setErr(r.error || '다시 연결하지 못했습니다'); setBusy(false); }
+  }
+  useEffect(() => {
+    const last = Number(sessionStorage.getItem('reauth-at') || 0);
+    if (app?.reconnect && Date.now() - last > 15000) reconnect();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (app?.reconnect) {
+    return (
+      <div className="grid h-full place-items-center px-5">
+        <div className="w-full max-w-[380px]">
+          <Logo />
+          <h1 className="mt-6 text-[22px] font-semibold tracking-tight">서버에 다시 연결</h1>
+          <p className="mt-1 text-[13.5px] text-muted">로그인이 만료되었습니다. 앱이 서버에서 새 토큰을 받아 다시 로그인합니다.</p>
+          {err && <div className="mt-3 whitespace-pre-wrap text-[13px] text-err">{err}</div>}
+          <Button variant="ink" disabled={busy} onClick={reconnect} className="mt-4 w-full">{busy && <Loader2 size={16} className="animate-spin" />} 다시 연결</Button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="grid h-full place-items-center px-5">
       <form className="w-full max-w-[380px]" onSubmit={async (e) => {

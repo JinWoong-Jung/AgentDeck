@@ -167,8 +167,7 @@ async function openTunnel(server, remotePort) {
 }
 
 async function connect(id, opts = {}) {
-  const existing = conns.get(id);
-  if (existing?.window && !existing.window.isDestroyed()) { existing.window.show(); existing.window.focus(); return { ok: true }; }
+  // an open window is reused, but always signed in again: the token on the server may have changed
 
   if (id === 'local') {
     sendStatus(id, '로컬 서버 시작 중…');
@@ -231,6 +230,13 @@ async function startRemote(id) {
 }
 
 function openServerWindow(id, title, url, partition) {
+  const open = conns.get(id)?.window;
+  if (open && !open.isDestroyed()) {
+    open.loadURL(url);
+    open.show(); open.focus();
+    if (launcher && !launcher.isDestroyed()) launcher.webContents.send('servers:status', { id, text: '' });
+    return;
+  }
   const win = new BrowserWindow({
     width: 1360, height: 880, minWidth: 420, minHeight: 500, title: `AgentDeck — ${title}`,
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#101216' : '#f9f8f5',
@@ -277,6 +283,16 @@ function guard(fn) {
     return fn(...args);
   };
 }
+
+ipcMain.handle('server:reconnect', async (e) => {
+  for (const [id, c] of conns) {
+    if (c.window && !c.window.isDestroyed() && c.window.webContents === e.sender) {
+      try { const r = await connect(id); return r?.ok ? { ok: true } : { ok: false, error: r?.error }; }
+      catch (err) { return { ok: false, error: String(err?.message ?? err) }; }
+    }
+  }
+  return { ok: false, error: 'unknown window' };
+});
 
 ipcMain.handle('servers:list', guard(async () => ({
   servers: loadServers(), sshHosts: sshHosts(),

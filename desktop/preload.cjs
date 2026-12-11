@@ -14,5 +14,8 @@ contextBridge.exposeInMainWorld('agentdeck', {
     connect: (id) => ipcRenderer.invoke('servers:connect', id),
     startRemote: (id) => ipcRenderer.invoke('servers:startRemote', id),
     onStatus: (cb) => ipcRenderer.on('servers:status', (_e, s) => cb(s)),
-  } : {}),
+  } : {
+    // a server page whose login expired asks the app to sign in again
+    reconnect: () => ipcRenderer.invoke('server:reconnect'),
+  }),
 });
