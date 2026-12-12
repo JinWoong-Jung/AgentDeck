@@ -1,7 +1,7 @@
 // Development-only scripted agent (AGENTDECK_FAKE_AGENTS=1). Lets the UI be exercised
 // end to end without API access: streaming text, tools, approvals, questions, plans, diffs.
 import { randomUUID } from 'node:crypto';
-import type { AgentUsage, AgentInfo, AgentKind, EventBody, ExistingSession, SessionMeta } from '../../../shared/types.js';
+import type { AccountState, LoginFlow, AgentUsage, AgentInfo, AgentKind, EventBody, ExistingSession, SessionMeta } from '../../../shared/types.js';
 import type { AgentDriver, AgentRuntime, AgentSink, Attachment, PermissionAnswer } from './base.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -214,5 +214,27 @@ export class FakeDriver implements AgentDriver {
         { label: '주간', usedPercent: 93, resetsAt: Date.now() + 1.2 * 24 * h },
       ] };
   }
+  // a pretend account: sign out, then in with any code (Claude) or by waiting (Codex)
+  private signedIn = true;
+  private flow: LoginFlow | null = null;
+  async account(): Promise<AccountState> {
+    return this.signedIn
+      ? { agent: this.kind, loggedIn: true, email: this.kind === 'claude' ? 'jinwoong@example.com' : 'jinwoong@example.com', plan: this.kind === 'claude' ? 'max' : 'pro', method: this.kind === 'claude' ? 'claude.ai' : 'ChatGPT', login: this.flow ?? undefined }
+      : { agent: this.kind, loggedIn: false, login: this.flow ?? undefined };
+  }
+  async login(): Promise<LoginFlow> {
+    this.flow = this.kind === 'claude'
+      ? { url: 'https://example.com/fake-claude-login', needsCode: true, startedAt: Date.now() }
+      : { url: 'https://example.com/fake-device', userCode: 'ABCD-1234', needsCode: false, startedAt: Date.now() };
+    if (this.kind === 'codex') { const f = this.flow; setTimeout(() => { f.done = true; this.signedIn = true; }, 4000); }
+    return this.flow;
+  }
+  async loginCode(code: string) {
+    if (!this.flow) throw new Error('진행 중인 로그인이 없습니다');
+    if (code.trim() !== 'ok') { this.flow.error = "That doesn't look like the full code."; return; }
+    this.flow.done = true; this.flow.error = undefined; this.signedIn = true;
+  }
+  cancelLogin() { this.flow = null; }
+  async logout() { this.signedIn = false; this.flow = null; }
   shutdown() { this.real.shutdown(); }
 }

@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { open, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -8,8 +9,8 @@ import {
   query, listSessions, getSessionMessages, createSdkMcpServer, tool,
   type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type PermissionResult, type PermissionUpdate,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, SessionMeta, Question, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
-import { type BinChoice, installManaged, npmBin, npmLatest, pickClaude, run } from '../bins.js';
+import type { AccountState, AgentInfo, AgentUsage, LoginFlow, EventBody, ExistingSession, FileDiff, SessionMeta, Question, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
+import { type BinChoice, bundledClaudeExe, installManaged, npmBin, npmLatest, pickClaude, run } from '../bins.js';
 import {
   type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer, type TeamApi,
   simpleDiff, toolKindFromName, truncate,
@@ -781,6 +782,121 @@ export class ClaudeDriver implements AgentDriver {
     }
   }
 
+  // ---------- account ----------
+  private accountCache: { at: number; value: AccountState } | null = null;
+  private loginProc: ChildProcessWithoutNullStreams | null = null;
+  private loginFlow: LoginFlow | null = null;
+  private loginOut = '';
+  /** called after signing in or out, so running CLIs pick up the new login */
+  onAuthChange?: () => void;
+
+  private get authExe(): string | null {
+    const b = this.bin ?? bundledClaudeExe();
+    return b && existsSync(b) ? b : null;
+  }
+
+  private authChanged() {
+    this.accountCache = null;
+    this.usageCache = null;
+    this.onAuthChange?.();
+  }
+
+  async account(): Promise<AccountState> {
+    const login = this.loginFlow ?? undefined;
+    if (this.accountCache && Date.now() - this.accountCache.at < 60_000) return { ...this.accountCache.value, login };
+    const exe = this.authExe;
+    if (!exe) return { agent: 'claude', loggedIn: null, error: 'claude CLI가 없습니다', login };
+    const r = await run(exe, ['auth', 'status', '--json'], { timeout: 15000 });
+    let st: any = null;
+    try { st = JSON.parse(r.out.slice(r.out.indexOf('{'))); } catch { /* not JSON */ }
+    if (!st) return { agent: 'claude', loggedIn: null, error: r.out.slice(0, 200) || '로그인 상태를 확인하지 못했습니다', login };
+    const value: AccountState = { agent: 'claude', loggedIn: !!st.loggedIn, method: authMethodLabel(st), email: st.email, org: st.orgName, plan: st.subscriptionType };
+    if (st.loggedIn) {
+      const info = await this.accountInfo().catch(() => null);
+      if (info) { value.email = info.email ?? value.email; value.org = info.organization ?? value.org; value.plan = info.subscriptionType ?? value.plan; }
+    }
+    this.accountCache = { at: Date.now(), value };
+    return { ...value, login };
+  }
+
+  /** email, organization and plan from a short-lived CLI; no prompt is sent */
+  private async accountInfo(): Promise<any> {
+    const input = new InputQueue();
+    let q: Query | null = null;
+    try {
+      q = query({ prompt: input, options: { cwd: homedir(), settingSources: [], persistSession: false, pathToClaudeCodeExecutable: this.bin } as any });
+      let timer: NodeJS.Timeout | undefined;
+      return await Promise.race([
+        q.accountInfo(),
+        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), 30_000); }),
+      ]).finally(() => clearTimeout(timer));
+    } finally {
+      input.end();
+      try { q?.close(); } catch { /* ignore */ }
+    }
+  }
+
+  /** `claude auth login` prints a URL and waits for the code the page shows (works without a terminal) */
+  async login(): Promise<LoginFlow> {
+    this.cancelLogin();
+    const exe = this.authExe;
+    if (!exe) throw new Error('claude CLI가 없습니다');
+    const proc = spawn(exe, ['auth', 'login', '--claudeai'], { stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
+    this.loginProc = proc;
+    this.loginOut = '';
+    const flow: LoginFlow = { url: '', needsCode: true, startedAt: Date.now() };
+    const onData = (d: Buffer) => { this.loginOut += stripAnsi(String(d)); };
+    proc.stdout.on('data', onData);
+    proc.stderr.on('data', onData);
+    proc.on('error', (e) => { flow.done = true; flow.error = e.message; });
+    proc.on('exit', (code) => {
+      if (this.loginProc === proc) this.loginProc = null;
+      flow.done = true;
+      if (code === 0) { this.authChanged(); return; }
+      flow.error ??= lastLines(this.loginOut) || `로그인 실패 (code ${code})`;
+    });
+    for (let i = 0; i < 150 && !flow.done; i++) {
+      const m = this.loginOut.match(/https:\/\/\S+/);
+      if (m) { flow.url = m[0]; break; }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!flow.url) {
+      try { proc.kill(); } catch { /* ignore */ }
+      throw new Error(flow.error || lastLines(this.loginOut) || '로그인 주소를 받지 못했습니다');
+    }
+    this.loginFlow = flow;
+    return flow;
+  }
+
+  async loginCode(code: string): Promise<void> {
+    const proc = this.loginProc, flow = this.loginFlow;
+    if (!proc || !flow || flow.done) throw new Error('진행 중인 로그인이 없습니다. 다시 시작해 주세요');
+    const before = this.loginOut.length;
+    flow.error = undefined;
+    proc.stdin.write(code.trim() + '\n');
+    // wait for the CLI to finish, or to complain about the code
+    for (let i = 0; i < 300 && !flow.done; i++) {
+      const added = this.loginOut.slice(before);
+      if (/doesn.t look|invalid|expired|error|failed/i.test(added)) { flow.error = lastLines(added); return; }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (flow.error) throw new Error(flow.error);
+  }
+
+  cancelLogin() {
+    try { this.loginProc?.kill(); } catch { /* ignore */ }
+    this.loginProc = null;
+    this.loginFlow = null;
+  }
+
+  async logout(): Promise<void> {
+    const exe = this.authExe;
+    if (!exe) throw new Error('claude CLI가 없습니다');
+    const r = await run(exe, ['auth', 'logout'], { timeout: 20000 });
+    this.authChanged();
+    if (r.code !== 0) throw new Error(r.out || '로그아웃하지 못했습니다');
+  }
+
   // ---------- plan usage ----------
 
   async usage(): Promise<AgentUsage> {
@@ -864,4 +980,15 @@ export class ClaudeDriver implements AgentDriver {
   restart() { this.refresh().catch(() => {}); }
 
   shutdown() {}
+}
+
+function stripAnsi(s: string) { return s.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '').replace(/\r/g, '\n'); }
+function lastLines(s: string, n = 3) { return s.split('\n').map((l) => l.trim()).filter(Boolean).slice(-n).join('\n').slice(0, 400); }
+function authMethodLabel(st: any): string | undefined {
+  const m = String(st.authMethod ?? '');
+  if (st.apiProvider && st.apiProvider !== 'firstParty') return st.apiProvider;
+  if (/api.?key/i.test(m)) return 'API 키';
+  if (m === 'oauth_token') return '토큰 (환경 변수)';
+  if (/console/i.test(m)) return 'Anthropic Console';
+  return m ? 'claude.ai' : undefined;
 }

@@ -68,6 +68,9 @@ const push = new Push(cfg);
 push.isWatched = (sid) => [...clients].some((c) => c.visible && c.focus === sid);
 const sessions = new SessionManager(store, drivers, broadcast, push, resolveUpload);
 const updater = new Updater(root, realDrivers, (k) => sessions.reloadAgent(k), () => restartSelf());
+// a new login: running CLIs start again (after their turn) with it
+claudeDriver.onAuthChange = () => sessions.reloadAgent('claude');
+codexDriver.onAuthChange = () => sessions.reloadAgent('codex');
 
 // ---------------- auth ----------------
 const tokenHash = createHash('sha256').update(cfg.token).digest('hex');
@@ -235,6 +238,23 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
       agent: d.kind, windows: [], error: String(e?.message ?? e), updatedAt: Date.now(),
     }))));
     return json(res, 200, list.filter(Boolean));
+  }
+
+  // ---- accounts ----
+  if (p === '/api/accounts' && method === 'GET') {
+    const list = await Promise.all(Object.values(drivers).map((d) => d.account?.().catch((e: any) => ({
+      agent: d.kind, loggedIn: null, error: String(e?.message ?? e),
+    }))));
+    return json(res, 200, list.filter(Boolean));
+  }
+  const am = p.match(/^\/api\/accounts\/(claude|codex)\/(login|code|cancel|logout)$/);
+  if (am && method === 'POST') {
+    const d = drivers[am[1] as AgentKind];
+    if (am[2] === 'login') { if (!d.login) return json(res, 400, { error: '지원하지 않습니다' }); return json(res, 200, await d.login()); }
+    if (am[2] === 'code') { await d.loginCode?.((await readJson<{ code: string }>(req)).code ?? ''); return json(res, 200, await d.account!()); }
+    if (am[2] === 'cancel') { d.cancelLogin?.(); return json(res, 200, { ok: true }); }
+    await d.logout?.();
+    return json(res, 200, { ok: true });
   }
 
   // ---- updates ----

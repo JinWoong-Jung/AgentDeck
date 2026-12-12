@@ -167,3 +167,16 @@ export async function npmLatest(pkg: string): Promise<string | undefined> {
 export function isNpmGlobal(bin: string): boolean {
   try { return realpathSync(bin).includes(join('node_modules', '@openai', 'codex')) || realpathSync(bin).includes(join('node_modules', '@anthropic-ai', 'claude-code')); } catch { return false; }
 }
+
+/** the native claude binary inside the Agent SDK's platform package (for `claude auth …`) */
+export function bundledClaudeExe(): string | null {
+  const base = `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}`;
+  for (const name of [base, `${base}-musl`]) {
+    try {
+      const dir = dirname(req.resolve(`${name}/package.json`));
+      const exe = join(dir, process.platform === 'win32' ? 'claude.exe' : 'claude');
+      if (existsSync(exe)) return exe;
+    } catch { /* not installed */ }
+  }
+  return null;
+}

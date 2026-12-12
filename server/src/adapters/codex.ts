@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { existsSync } from 'node:fs';
-import type { AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, Question, SessionMeta, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
+import type { AccountState, LoginFlow, AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, Question, SessionMeta, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
 import { type BinChoice, bundledCodexBin, installManaged, isNpmGlobal, npmBin, npmLatest, pickCodex, run } from '../bins.js';
 import { type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer, truncate } from './base.js';
 
@@ -86,6 +86,8 @@ class CodexServer {
   lastError = '';
   /** threadId -> runtime */
   handlers = new Map<string, Handler>();
+  /** notifications that belong to no thread (e.g. account/login/completed) */
+  onGlobal?: (method: string, params: Json) => void;
 
   constructor(public bin: string) {}
 
@@ -189,6 +191,8 @@ class CodexServer {
       else this.respondError(msg.id, `agentdeck: no handler for ${msg.method}`);
     } else if (h) {
       h.onNotification(msg.method, msg.params);
+    } else {
+      this.onGlobal?.(msg.method, msg.params);
     }
   }
 
@@ -706,6 +710,60 @@ export class CodexDriver implements AgentDriver {
       tr.completed(item);
     }
     return { events: out, cursor: String(items.length) };
+  }
+
+  // ---------- account ----------
+  private loginFlow: (LoginFlow & { loginId?: string }) | null = null;
+  onAuthChange?: () => void;
+
+  async account(): Promise<AccountState> {
+    const login = this.publicFlow();
+    try {
+      const r = await withTimeout(this.server.call('account/read', { refreshToken: false }), 20000, '계정 확인 시간 초과');
+      const a = r?.account;
+      if (!a) return { agent: 'codex', loggedIn: false, login };
+      return {
+        agent: 'codex', loggedIn: true, login,
+        email: a.email ?? undefined, plan: a.planType ?? undefined, org: a.workspaceName ?? undefined,
+        method: a.type === 'chatgpt' ? 'ChatGPT' : a.type === 'apiKey' ? 'API 키' : a.type,
+      };
+    } catch (e: any) {
+      return { agent: 'codex', loggedIn: null, error: String(e?.message ?? e), login };
+    }
+  }
+
+  /** device-code sign-in: open the URL anywhere and type the code; the app-server reports when it is done */
+  async login(): Promise<LoginFlow> {
+    this.cancelLogin();
+    await this.server.ensure();
+    this.server.onGlobal = (method, p) => {
+      if (method !== 'account/login/completed' || !this.loginFlow) return;
+      if (p?.loginId && this.loginFlow.loginId && p.loginId !== this.loginFlow.loginId) return;
+      this.loginFlow.done = true;
+      if (p?.success) { this.usageCache = null; this.onAuthChange?.(); }
+      else this.loginFlow.error = p?.error || '로그인하지 못했습니다';
+    };
+    const r = await withTimeout(this.server.request('account/login/start', { type: 'chatgptDeviceCode' }), 30000, '로그인을 시작하지 못했습니다');
+    this.loginFlow = { url: r.verificationUrl, userCode: r.userCode, needsCode: false, startedAt: Date.now(), loginId: r.loginId };
+    return this.publicFlow()!;
+  }
+
+  private publicFlow(): LoginFlow | undefined {
+    if (!this.loginFlow) return undefined;
+    const { loginId: _id, ...flow } = this.loginFlow;
+    return flow;
+  }
+
+  cancelLogin() {
+    const id = this.loginFlow?.loginId;
+    if (id && !this.loginFlow?.done) this.server.call('account/login/cancel', { loginId: id }).catch(() => {});
+    this.loginFlow = null;
+  }
+
+  async logout(): Promise<void> {
+    await withTimeout(this.server.call('account/logout', undefined), 20000, '로그아웃 시간 초과');
+    this.usageCache = null;
+    this.onAuthChange?.();
   }
 
   // ---------- plan usage ----------

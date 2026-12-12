@@ -5,6 +5,7 @@ import type { AgentKind, SessionMeta, Team } from '../../../shared/types';
 import { actions, teamOf, toast, useStore } from '../store';
 import { AgentMark, StatusDot, ThemeToggle, basename, relTime, stateText } from './ui';
 import { UsagePanel } from './Usage';
+import { AccountBar } from './Account';
 import { SessionMenu, type MenuAt } from './SessionMenu';
 
 export function Logo() {
@@ -195,6 +196,7 @@ export function Sidebar({ currentId, currentTeam, onOpen, onOpenTeam, onNew, onS
         )}
       </div>
       <UsagePanel />
+      <AccountBar onSettings={onSettings} />
       <SessionMenu at={menu} onClose={() => setMenu(null)} />
     </div>
   );

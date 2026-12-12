@@ -1,4 +1,4 @@
-import type {
+import type { AccountState, LoginFlow,
   AgentInfo, AgentKind, AgentUsage, EventBody, ExistingSession, FileDiff, PermissionChoice, SessionMeta, SessionState, SlashCommand, ToolKind, VersionInfo,
 } from '../../../shared/types.js';
 
@@ -100,6 +100,14 @@ export interface AgentDriver {
   restart?(): void;
   /** the "/" commands available in a session */
   commands?(meta: SessionMeta): Promise<SlashCommand[]>;
+  /** the signed-in account, and a sign-in that is in progress */
+  account?(): Promise<AccountState>;
+  /** start signing in; the user opens the URL in any browser */
+  login?(): Promise<LoginFlow>;
+  /** Claude: the code the sign-in page showed */
+  loginCode?(code: string): Promise<void>;
+  cancelLogin?(): void;
+  logout?(): Promise<void>;
   shutdown(): void;
 }
 

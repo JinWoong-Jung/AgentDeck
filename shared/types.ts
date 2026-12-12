@@ -79,6 +79,52 @@ export interface AgentUsage {
   updatedAt: number;
 }
 
+// ---------- accounts ----------
+
+export interface LoginFlow {
+  /** open this in a browser */
+  url: string;
+  /** Codex: the one-time code to type on that page */
+  userCode?: string;
+  /** Claude: the page shows a code that must be pasted back here */
+  needsCode: boolean;
+  startedAt: number;
+  /** set when the flow ended; done without error means signed in */
+  done?: boolean;
+  error?: string;
+}
+
+export interface AccountState {
+  agent: AgentKind;
+  /** null: could not tell (CLI missing, error) */
+  loggedIn: boolean | null;
+  email?: string;
+  org?: string;
+  plan?: string;
+  /** how it is signed in, e.g. claude.ai, API key */
+  method?: string;
+  error?: string;
+  login?: LoginFlow;
+}
+
+// ---------- preferences kept on the server (shared by every device) ----------
+
+export interface AgentDefaults { model?: string; effort?: string; mode?: string }
+export type NotifyKind = 'approval' | 'done' | 'error' | 'team';
+
+export interface Prefs {
+  defaults: { agent?: AgentKind; cwd?: string; claude?: AgentDefaults; codex?: AgentDefaults };
+  notify: {
+    approval: boolean; done: boolean; error: boolean; team: boolean;
+    /** desktop notifications make a sound */
+    sound: boolean;
+    /** tz: the browser's getTimezoneOffset() when saved, so the server checks the user's own clock */
+    quiet: { enabled: boolean; from: string; to: string; tz?: number };
+  };
+  /** the address phones use to reach this server (for the pairing QR) */
+  publicUrl?: string;
+}
+
 export interface VersionInfo {
   /** what is running now */
   current: string;

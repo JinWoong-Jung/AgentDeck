@@ -13,7 +13,6 @@ export function Composer({ session, info }: { session: SessionMeta; info?: Agent
   const [text, setText] = useState(() => drafts.get(session.id) ?? '');
   const [images, setImages] = useState<{ id: string; url: string }[]>([]);
   const [uploading, setUploading] = useState(0);
-  const [slashIdx, setSlashIdx] = useState(0);
   const ta = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const running = session.state === 'running' || session.state === 'starting' || session.state === 'waiting';

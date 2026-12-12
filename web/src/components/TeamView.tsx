@@ -5,7 +5,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
 import clsx from 'clsx';
 import {
-  Plus, Maximize2, Minus, Square, Send, MoreHorizontal, ExternalLink, Pencil, Unlink, CornerDownLeft, Crown, AlertTriangle, Loader2,
+  Plus, Maximize2, Minus, Square, Send, MoreHorizontal, ExternalLink, Pencil, Unlink, CornerDownLeft, Crown, Loader2,
   ArrowLeft, Users, Trash2, Target, UserPlus, Maximize,
 } from 'lucide-react';
 import type { AgentKind, SessionMeta, Team, TeamMemberRef, TimelineEvent } from '../../../shared/types';
@@ -16,7 +16,7 @@ import { SessionView } from './SessionView';
 
 type Pt = { x: number; y: number };
 const LEAD_W = 300;
-const NODE_W = 268;
+const NODE_W = 216;
 
 function defaultPos(i: number, n: number): Pt {
   const a = -Math.PI / 2 + Math.PI / n + (2 * Math.PI * i) / n;
@@ -34,10 +34,6 @@ function ctrl(a: Pt, b: Pt): Pt {
   return { x: mx - dy * 0.12, y: my + dx * 0.12 };
 }
 const qpath = (a: Pt, c: Pt, b: Pt) => `M${a.x},${a.y} Q${c.x},${c.y} ${b.x},${b.y}`;
-
-function plain(md: string) {
-  return md.replace(/```[\s\S]*?```/g, ' ').replace(/^\s*([-*+]|\d+\.)\s+/gm, '').replace(/[#*_`>|]+/g, ' ').replace(/\s+/g, ' ').trim();
-}
 
 type Member = { s: SessionMeta; ref: TeamMemberRef };
 
@@ -65,27 +61,6 @@ function treeOrder(members: Member[], boss: Map<string, string | null>): { m: Me
   };
   walk(null, 0);
   return out;
-}
-
-/** one line describing what a member is doing right now */
-function activity(s: SessionMeta, task: string | undefined, events: TimelineEvent[] = [], live: Record<string, LiveEvent> = {}): { tone: 'warn' | 'live' | 'done' | 'none'; text: string } {
-  if (s.pending > 0) return { tone: 'warn', text: `승인 대기 ${s.pending}건 · 열어서 확인하세요` };
-  if (s.state === 'running' || s.state === 'starting') {
-    const streaming = Object.values(live).filter((l) => l.kind === 'assistant_delta').pop() as any;
-    if (streaming?.text) return { tone: 'live', text: plain(streaming.text).slice(-110) };
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (e.kind === 'turn_start' || e.kind === 'user_message') break;
-      if (e.kind === 'tool_start') return { tone: 'live', text: `${e.name} ${e.title ?? ''}`.trim() };
-    }
-    return { tone: 'live', text: '생각 중…' };
-  }
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i];
-    if (e.kind === 'assistant_message' && !e.parent) return { tone: 'done', text: plain(e.text).slice(0, 160) };
-    if (e.kind === 'user_message') break;
-  }
-  return { tone: 'none', text: task ? '' : '아직 맡은 작업이 없습니다' };
 }
 
 type ModalState =
@@ -480,7 +455,6 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, 
   const [text, setText] = useState('');
   const [menu, setMenu] = useState(false);
   const menuRef = useDismiss(menu, () => setMenu(false));
-  const act = activity(s, task, data?.events, data?.live);
   const busy = s.state === 'running' || s.state === 'starting';
   const warn = s.pending > 0 || s.state === 'waiting';
   const fail = (e: any) => toast(e?.message ?? String(e), 'error');
@@ -494,12 +468,12 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, 
   return (
     <div onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => { if (!composing && !(e.target as HTMLElement).closest('button,textarea,input,a,[data-menu]')) onOpen(); }}
-      title={selected ? undefined : '눌러서 오른쪽에 대화 열기'}
+      title={[role && `역할: ${role}`, manager && manager.id !== team.leadId && `${manager.title} 아래`, task, !selected && '눌러서 오른쪽에 대화 열기'].filter(Boolean).join('\n')}
       className={clsx('rise cursor-pointer rounded-card border bg-surface shadow-card transition-shadow',
         warn ? 'border-warn/60' : busy ? (s.agent === 'claude' ? 'border-claude/50' : 'border-codex/50') : 'border-line',
         busy && 'node-glow', selected && 'ring-2 ring-ink/70')}
       style={busy ? { ['--glow' as any]: `var(--${s.agent})` } : undefined}>
-      <div onPointerDown={onDragStart} className={clsx('flex items-center gap-2 px-3.5 pt-3', onDragStart && 'cursor-grab active:cursor-grabbing')}>
+      <div onPointerDown={onDragStart} className={clsx('flex items-center gap-2 px-3 pt-2.5', onDragStart && 'cursor-grab active:cursor-grabbing')}>
         <span className={clsx('grid size-7 shrink-0 place-items-center rounded-[9px]', s.agent === 'claude' ? 'bg-claude-soft' : 'bg-codex-soft')}>
           <AgentMark agent={s.agent} size={15} />
         </span>
@@ -510,8 +484,7 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, 
           </div>
           <div className="flex items-center gap-1.5 text-[11.5px] text-faint">
             <StatusDot s={s} className="size-1.5" />
-            <span className={clsx(warn ? 'text-warn' : busy && 'text-ok')}>{stateText(s)}</span>
-            <span>·</span><span className="truncate">{agentLabel(s.agent)}{s.model ? ` · ${s.model}` : ''}</span>
+            <span className={clsx('truncate', warn ? 'text-warn' : busy && 'text-ok')}>{stateText(s)}</span>
           </div>
         </div>
         <div ref={menuRef} data-menu className="relative">
@@ -540,23 +513,8 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, 
         </div>
       </div>
 
-      {!lead && (role || (manager && manager.id !== team.leadId)) && (
-        <div className="px-3.5 pt-3 text-center" title={task ? `${role ?? ''}\n\n${task}`.trim() : role}>
-          {role && <div className="line-clamp-2 text-[13.5px] font-semibold leading-snug text-fg">{role}</div>}
-          {manager && manager.id !== team.leadId && <div className="mt-0.5 text-[11.5px] text-faint">{manager.title} 아래</div>}
-        </div>
-      )}
-
-      {act.text && (
-        <div className={clsx('mx-3.5 mt-2.5 flex items-start gap-1.5 rounded-[9px] px-2.5 py-2 text-[12px] leading-snug',
-          act.tone === 'warn' ? 'bg-warn-soft text-warn' : act.tone === 'live' ? 'bg-tint text-fg' : 'bg-tint text-muted')}>
-          {act.tone === 'warn' ? <AlertTriangle size={13} className="mt-px shrink-0" /> : act.tone === 'live' ? <Loader2 size={13} className="mt-px shrink-0 animate-spin" /> : null}
-          <span className={clsx(act.tone === 'live' ? 'line-clamp-1 font-mono text-[11.5px]' : 'line-clamp-3')}>{act.text}</span>
-        </div>
-      )}
-
       {composing ? (
-        <div className="m-3 mt-2.5 rounded-[10px] border border-line-strong bg-bg p-1.5">
+        <div className="m-2.5 mt-2 rounded-[10px] border border-line-strong bg-bg p-1.5">
           <textarea autoFocus value={text} onChange={(e) => setText(e.target.value)} rows={2}
             placeholder={`${s.title}에게 보낼 지시`}
             onKeyDown={(e) => {
@@ -570,12 +528,12 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, 
           </div>
         </div>
       ) : (
-        <div className="flex items-center gap-1 px-2.5 pb-2.5 pt-2">
+        <div className="flex items-center gap-0.5 px-2 pb-2 pt-1.5">
           <Button size="sm" variant="ghost" onClick={() => setComposing(true)}><Send size={13} />지시</Button>
           <Button size="sm" variant="ghost" onClick={onOpen}><ExternalLink size={13} />{selected ? '닫기' : '열기'}</Button>
           <button onClick={onAddSub} title="이 에이전트 아래에 서브에이전트 추가"
             className="grid size-7 place-items-center rounded-[7px] text-faint hover:bg-tint hover:text-fg"><UserPlus size={14} /></button>
-          {(busy || warn) && <Button size="sm" variant="ghost" onClick={() => actions.interrupt(s.id)} className="ml-auto text-err"><Square size={11} fill="currentColor" />중단</Button>}
+          {(busy || warn) && <button onClick={() => actions.interrupt(s.id)} title="중단" className="ml-auto grid size-7 place-items-center rounded-[7px] text-err hover:bg-tint"><Square size={11} fill="currentColor" /></button>}
         </div>
       )}
     </div>
