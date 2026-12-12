@@ -34,6 +34,7 @@
     },
     "files": [
       "main.cjs",
+      "ssh.cjs",
       "preload.cjs",
       "launcher.html",
       "package.json",

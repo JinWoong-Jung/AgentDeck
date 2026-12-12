@@ -18,6 +18,10 @@ contextBridge.exposeInMainWorld('agentdeck', {
     connect: (id) => ipcRenderer.invoke('servers:connect', id),
     startRemote: (id) => ipcRenderer.invoke('servers:startRemote', id),
     onStatus: (cb) => ipcRenderer.on('servers:status', (_e, s) => cb(s)),
+    // SSH asks for a password or a one-time code
+    onAsk: (cb) => ipcRenderer.on('servers:ask', (_e, q) => cb(q)),
+    answer: (reqId, answer, save) => ipcRenderer.invoke('servers:answer', reqId, answer, save),
+    forget: (id) => ipcRenderer.invoke('servers:forget', id),
   } : {
     // a server page whose login expired asks the app to sign in again
     reconnect: () => ipcRenderer.invoke('server:reconnect'),

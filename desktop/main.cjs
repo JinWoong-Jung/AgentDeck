@@ -1,9 +1,10 @@
 // AgentDeck desktop (macOS): a launcher for AgentDeck servers.
 //  - "This Mac": runs the bundled AgentDeck server locally with the Mac's own claude / codex.
-//  - SSH servers: opens an SSH tunnel (using ~/.ssh/config) and signs in with the server's token.
+//  - SSH servers: connects with the system ssh (~/.ssh/config; a password or code is asked in the app),
+//    starts AgentDeck there when it is not running, tunnels to it and signs in with the server's token.
 //  - URL servers: opens a URL such as https://lab.tailnet.ts.net.
 // Every server gets its own window and cookie partition.
-const { app, BrowserWindow, ipcMain, Menu, shell, nativeTheme, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, shell, nativeTheme, dialog, safeStorage } = require('electron');
 const { spawn, execFile, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -11,6 +12,7 @@ const path = require('node:path');
 const net = require('node:net');
 const http = require('node:http');
 const crypto = require('node:crypto');
+const { SshHub } = require('./ssh.cjs');
 
 app.setName('AgentDeck');
 
@@ -89,13 +91,6 @@ async function waitFor(port, ms) {
   return false;
 }
 
-function sshExec(host, command, timeoutMs = 20000) {
-  return new Promise((resolve) => {
-    execFile('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host, command], { timeout: timeoutMs, maxBuffer: 1024 * 1024 },
-      (err, stdout, stderr) => resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) }));
-  });
-}
-
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 // ~ must stay unquoted so the remote shell expands it
 const remotePath = (p) => (p.startsWith('~/') ? `~/${shq(p.slice(2))}` : p === '~' ? '~' : shq(p));
@@ -142,29 +137,111 @@ function localToken() {
   return JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).token;
 }
 
-async function openTunnel(server, remotePort) {
-  const port = await freePort();
-  const proc = spawn('ssh', [
-    '-N', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3',
-    '-L', `${port}:127.0.0.1:${remotePort}`, server.host,
-  ], { stdio: ['ignore', 'ignore', 'pipe'] });
-  let stderr = '';
-  proc.stderr.on('data', (d) => { stderr += d; });
-  const exited = new Promise((r) => proc.on('exit', r));
-  // wait until the forward is listening (or ssh gave up)
-  const ok = await Promise.race([
-    (async () => {
-      for (let i = 0; i < 40; i++) {
-        const listening = await new Promise((r) => { const s = net.connect(port, '127.0.0.1', () => { s.end(); r(true); }); s.on('error', () => r(false)); });
-        if (listening) return true;
-        await new Promise((r) => setTimeout(r, 300));
-      }
-      return false;
-    })(),
-    exited.then(() => false),
-  ]);
-  if (!ok) { proc.kill(); throw new Error(`SSH 터널을 열지 못했습니다. ${stderr.trim()}`); }
-  return { port, proc };
+// ---------- SSH: one connection per server, questions asked in the launcher ----------
+let hub = null;
+const secretsFile = () => path.join(app.getPath('userData'), 'ssh-secrets.json');
+function loadSecrets() { try { return JSON.parse(fs.readFileSync(secretsFile(), 'utf8')); } catch { return {}; } }
+function saveSecrets(x) { fs.writeFileSync(secretsFile(), JSON.stringify(x, null, 2), { mode: 0o600 }); }
+// whether passwords can go to the keychain; known once the app is ready
+let keychain = false;
+async function checkKeychain() {
+  try { keychain = !!(await safeStorage.isAsyncEncryptionAvailable()); } catch { keychain = false; }
+  // Linux without a keyring would only obfuscate: do not offer to store there
+  if (keychain && process.platform === 'linux') { try { keychain = safeStorage.getSelectedStorageBackend() !== 'basic_text'; } catch { keychain = false; } }
+}
+const canSave = () => keychain;
+
+/** questions waiting for the user: reqId -> resolve */
+const asks = new Map();
+function launcherReady() {
+  showLauncher();
+  const wc = launcher.webContents;
+  return wc.isLoading() ? new Promise((r) => wc.once('did-finish-load', r)) : Promise.resolve();
+}
+
+async function askUser(q) {
+  const server = loadServers().find((s) => s.id === q.id);
+  const name = server?.name || q.host;
+  if (q.kind === 'hostkey') {
+    const opts = {
+      type: 'question', message: `${name}에 처음 접속합니다`,
+      detail: `${q.prompt}\n\n이 서버가 맞다면 접속을 누르세요. 다음부터는 묻지 않습니다.`,
+      buttons: ['접속', '취소'], defaultId: 0, cancelId: 1,
+    };
+    const { response } = launcher && !launcher.isDestroyed() ? await dialog.showMessageBox(launcher, opts) : await dialog.showMessageBox(opts);
+    return response === 0 ? 'yes' : null;
+  }
+  await launcherReady();
+  const reqId = crypto.randomUUID();
+  return new Promise((resolve) => {
+    asks.set(reqId, resolve);
+    launcher.webContents.send('servers:ask', {
+      reqId, id: q.id, name, prompt: q.prompt, kind: q.kind,
+      canSave: canSave() && (q.kind === 'password' || q.kind === 'passphrase'),
+    });
+    launcher.show(); launcher.focus();
+  });
+}
+
+function sshHub() {
+  if (hub) return hub;
+  hub = new SshHub({
+    helperDir: path.join(app.getPath('userData'), 'ssh'),
+    nodeBin: process.execPath,
+    ask: askUser,
+    saved: async (id, prompt) => {
+      const enc = loadSecrets()[id]?.[prompt];
+      if (!enc || !canSave()) return null;
+      try { return (await safeStorage.decryptStringAsync(Buffer.from(enc, 'base64'))).result; } catch { return null; }
+    },
+    store: async (id, prompt, answer) => {
+      if (!canSave()) return;
+      const enc = (await safeStorage.encryptStringAsync(answer)).toString('base64');
+      const all = loadSecrets();
+      all[id] = { ...(all[id] || {}), [prompt]: enc };
+      saveSecrets(all);
+    },
+  });
+  return hub;
+}
+
+const START_FAIL = {
+  3: (dir) => `원격에 ${dir} 폴더가 없습니다. 서버 설정의 설치 경로를 확인해 주세요.`,
+  4: (dir) => `원격 ${dir}에 빌드된 AgentDeck이 없습니다. README대로 설치하고 npm run build 했는지 확인해 주세요.`,
+  5: () => '원격에서 node를 찾지 못했습니다. node 22 이상을 설치해 주세요.',
+};
+
+/** start AgentDeck on the server in the background; it keeps running after SSH disconnects */
+async function remoteStart(id, server) {
+  const dir = server.remoteDir || '~/AgentDeck';
+  const script = [
+    `cd ${remotePath(dir)} 2>/dev/null || exit 3`,
+    'test -f server/dist/server/src/index.js || exit 4',
+    'if systemctl --user cat agentdeck >/dev/null 2>&1; then systemctl --user start agentdeck; exit $?; fi',
+    'NODE=$(command -v node || ls -d "$HOME"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -1)',
+    '[ -n "$NODE" ] || exit 5',
+    'mkdir -p "$HOME/.agentdeck"',
+    'if command -v setsid >/dev/null 2>&1; then D=setsid; else D=; fi',
+    '$D nohup "$NODE" server/dist/server/src/index.js >> "$HOME/.agentdeck/server.log" 2>&1 < /dev/null &',
+    'echo started',
+  ].join('\n');
+  // an interactive login shell, so agents get the same PATH (conda, nvm, ...) as in a terminal;
+  // plain sh when the user's shell setup does not cope with running without a terminal
+  let r = await sshHub().exec(id, `\${SHELL:-/bin/bash} -lic ${shq(script)} < /dev/null`, 40000);
+  if (r.code !== 0 && !START_FAIL[r.code]) r = await sshHub().exec(id, `/bin/sh -c ${shq(script)}`, 40000);
+  if (START_FAIL[r.code]) throw new Error(START_FAIL[r.code](dir));
+  if (r.code !== 0) throw new Error(`원격에서 AgentDeck을 켜지 못했습니다: ${(r.stderr || r.stdout).trim().split('\n').slice(-6).join('\n')}`);
+}
+
+async function remoteConfig(id) {
+  const r = await sshHub().exec(id, 'cat ~/.agentdeck/config.json');
+  if (r.code !== 0) return null;
+  try { return JSON.parse(r.stdout); } catch { throw new Error('원격 ~/.agentdeck/config.json을 읽을 수 없습니다'); }
+}
+
+async function remoteLogTail(id) {
+  const r = await sshHub().exec(id, 'tail -n 8 ~/.agentdeck/server.log 2>/dev/null');
+  return r.stdout.trim();
 }
 
 async function connect(id, opts = {}) {
@@ -187,46 +264,44 @@ async function connect(id, opts = {}) {
     return { ok: true };
   }
 
-  // SSH: read the remote token/port, then tunnel
+  // SSH: connect, start AgentDeck there if needed, then tunnel to it
   sendStatus(id, `${server.host}에 SSH 연결 중…`);
-  const home = (server.dataDir || '~/.agentdeck').replace(/\/+$/, '');
-  const r = await sshExec(server.host, `cat ${remotePath(home)}/config.json`);
-  if (r.code === 255) {
-    throw new Error(`SSH 접속 실패: ${r.stderr.trim() || 'unknown'}\n비밀번호 입력 없이 접속되도록 SSH 키(ssh-agent)를 설정해 주세요.`);
+  await sshHub().ensure(id, server.host);
+  let cfg = await remoteConfig(id);
+  let started = false;
+  if (!cfg) {
+    // AgentDeck never ran there: its first start writes the config
+    sendStatus(id, '원격에서 AgentDeck 켜는 중…');
+    await remoteStart(id, server);
+    started = true;
+    for (let i = 0; i < 30 && !cfg; i++) { await new Promise((r) => setTimeout(r, 500)); cfg = await remoteConfig(id); }
+    if (!cfg) return { ok: false, canStart: true, error: `원격 AgentDeck이 켜지지 않았습니다.\n${await remoteLogTail(id)}`.trim() };
   }
-  if (r.code !== 0) {
-    return { ok: false, canStart: true, error: '원격 서버에서 AgentDeck 설정을 찾지 못했습니다. 설치 후 한 번 실행했는지 확인해 주세요.' };
-  }
-  let cfg;
-  try { cfg = JSON.parse(r.stdout); } catch { throw new Error('원격 config.json을 읽을 수 없습니다'); }
   const remotePort = Number(cfg.port || 8787);
-
-  let conn = conns.get(id);
-  if (!conn?.proc || conn.proc.exitCode !== null) {
-    sendStatus(id, 'SSH 터널 여는 중…');
-    const t = await openTunnel(server, remotePort);
-    conn = { ...t };
-    conns.set(id, conn);
-    t.proc.on('exit', () => { const c = conns.get(id); if (c?.proc === t.proc) c.proc = null; });
-  }
+  sendStatus(id, 'SSH 터널 여는 중…');
+  const port = await sshHub().forward(id, remotePort);
+  conns.set(id, { ...conns.get(id), port });
   sendStatus(id, '원격 AgentDeck 확인 중…');
-  if (!(await waitFor(conn.port, opts.afterStart ? 15000 : 4000))) {
-    return { ok: false, canStart: true, error: `원격 AgentDeck 서버(포트 ${remotePort})가 응답하지 않습니다. 꺼져 있는 것 같습니다.` };
+  if (!(await waitFor(port, started || opts.afterStart ? 20000 : 3000))) {
+    if (started || opts.afterStart) {
+      return { ok: false, canStart: true, error: `원격 AgentDeck(포트 ${remotePort})이 응답하지 않습니다.\n${await remoteLogTail(id)}`.trim() };
+    }
+    // not running: start it and wait
+    sendStatus(id, '원격에서 AgentDeck 켜는 중…');
+    await remoteStart(id, server);
+    return connect(id, { afterStart: true });
   }
-  openServerWindow(id, server.name, `http://127.0.0.1:${conn.port}/login?token=${encodeURIComponent(cfg.token)}`, `persist:srv-${id}`);
+  openServerWindow(id, server.name, `http://127.0.0.1:${port}/login?token=${encodeURIComponent(cfg.token)}`, `persist:srv-${id}`);
   return { ok: true };
 }
 
 async function startRemote(id) {
   const server = loadServers().find((s) => s.id === id);
   if (!server || server.type !== 'ssh') throw new Error('SSH 서버만 원격으로 시작할 수 있습니다');
-  sendStatus(id, '원격에서 AgentDeck 시작 중…');
-  const dir = server.remoteDir || '~/AgentDeck';
-  // prefer the systemd user unit when it is installed; otherwise start in the background
-  const cmd = `if systemctl --user cat agentdeck >/dev/null 2>&1; then systemctl --user start agentdeck; else cd ${remotePath(dir)} && mkdir -p ~/.agentdeck && (nohup node server/dist/server/src/index.js >> ~/.agentdeck/server.log 2>&1 &) ; fi`;
-  const r = await sshExec(server.host, `bash -lc ${shq(cmd)}`);
-  if (r.code !== 0) throw new Error(`원격 시작 실패: ${(r.stderr || r.stdout).trim()}`);
-  await new Promise((res) => setTimeout(res, 1500));
+  sendStatus(id, `${server.host}에 SSH 연결 중…`);
+  await sshHub().ensure(id, server.host);
+  sendStatus(id, '원격에서 AgentDeck 켜는 중…');
+  await remoteStart(id, server);
   return connect(id, { afterStart: true });
 }
 
@@ -271,7 +346,12 @@ function showLauncher() {
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
   });
   launcher.loadFile(path.join(__dirname, 'launcher.html'));
-  launcher.on('closed', () => { launcher = null; });
+  launcher.on('closed', () => {
+    launcher = null;
+    // nobody left to answer: cancel what was being asked
+    for (const r of asks.values()) r(null);
+    asks.clear();
+  });
 }
 
 // ---------- IPC (only the local launcher page may call these) ----------
@@ -406,7 +486,7 @@ ipcMain.handle('server:reconnect', async (e) => {
 });
 
 ipcMain.handle('servers:list', guard(async () => ({
-  servers: loadServers(), sshHosts: sshHosts(),
+  servers: loadServers().map((s) => ({ ...s, savedPassword: !!loadSecrets()[s.id] })), sshHosts: sshHosts(),
   local: { claude: which('claude'), codex: which('codex') },
   version: app.getVersion(),
 })));
@@ -419,17 +499,31 @@ ipcMain.handle('servers:save', guard(async (s) => {
     url: s.type === 'url' ? String(s.url || '').trim().replace(/\/+$/, '') : undefined,
   };
   if (clean.type === 'ssh' && !/^[\w.@:-]+$/.test(clean.host)) throw new Error('SSH 호스트 형식이 올바르지 않습니다');
+  // a different host is a different login: drop the connection and the stored password
+  const before = list.find((x) => x.id === clean.id);
+  if (before && before.host !== clean.host) { hub?.close(clean.id); forgetSecrets(clean.id); }
   if (clean.type === 'url' && !/^https?:\/\//.test(clean.url)) throw new Error('URL은 http(s)://로 시작해야 합니다');
   const i = list.findIndex((x) => x.id === clean.id);
   if (i >= 0) list[i] = clean; else list.push(clean);
   saveServers(list);
   return clean;
 }));
+function forgetSecrets(id) {
+  const all = loadSecrets();
+  if (all[id]) { delete all[id]; saveSecrets(all); }
+}
 ipcMain.handle('servers:remove', guard(async (id) => {
   saveServers(loadServers().filter((s) => s.id !== id));
-  const c = conns.get(id);
-  c?.proc?.kill(); c?.window?.close();
+  hub?.close(id);
+  forgetSecrets(id);
+  conns.get(id)?.window?.close();
   conns.delete(id);
+}));
+ipcMain.handle('servers:forget', guard(async (id) => { forgetSecrets(id); }));
+ipcMain.handle('servers:answer', guard(async (reqId, answer, save) => {
+  const r = asks.get(reqId);
+  asks.delete(reqId);
+  r?.(answer == null ? null : { answer: String(answer), save: !!save });
 }));
 const safe = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { return { ok: false, error: String(e?.message ?? e) }; } };
 ipcMain.handle('servers:connect', guard(safe((id) => connect(id))));
@@ -455,6 +549,7 @@ function buildMenu() {
 
 app.whenReady().then(() => {
   buildMenu();
+  checkKeychain();
   showLauncher();
   reportFailedUpdate();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) showLauncher(); });
@@ -463,6 +558,6 @@ app.whenReady().then(() => {
 // keep running in the dock on macOS like other Mac apps; agents keep working
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 app.on('before-quit', () => {
-  for (const c of conns.values()) { try { c.proc?.kill(); } catch { /* ignore */ } }
+  try { hub?.closeAll(); } catch { /* ignore */ }
   try { localServer?.proc.kill('SIGTERM'); } catch { /* ignore */ }
 });
