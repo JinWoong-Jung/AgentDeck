@@ -191,6 +191,7 @@ export interface CreateSessionReq {
   agent: AgentKind;
   cwd: string;
   model?: string;
+  effort?: string;
   mode?: string;
   prompt?: string;
   images?: string[];

@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import clsx from 'clsx';
-import { ArrowLeft, ArrowDown, GitCompare, MoreHorizontal, Pencil, Archive, ArchiveRestore, Trash2, TerminalSquare, GitBranch, Network, Crown, History, Maximize2, X } from 'lucide-react';
+import { FoldVertical, ArrowLeft, ArrowDown, GitCompare, MoreHorizontal, Pencil, Archive, ArchiveRestore, Trash2, TerminalSquare, GitBranch, Network, Crown, History, Maximize2, X } from 'lucide-react';
 import { useStore, actions, toast, teamOf, goTeam, goSession } from '../store';
+import type { SessionMeta } from '../../../shared/types';
 import { Timeline } from './Timeline';
 import { Composer } from './Composer';
 import { SidePanel } from './SidePanel';
@@ -78,11 +79,7 @@ export function SessionView({ id, onBack, embedded }: { id: string; onBack: () =
                 {session.gitBranch && <><GitBranch size={11} className="shrink-0" /><span className="truncate font-mono">{session.gitBranch}</span></>}
               </div>
             </div>
-            {session.usage?.contextTokens && session.usage.contextWindow ? (
-              <div className="hidden text-[11.5px] text-faint sm:block" title="컨텍스트 사용량">
-                {Math.round((session.usage.contextTokens / session.usage.contextWindow) * 100)}% ctx
-              </div>
-            ) : null}
+            <ContextMeter session={session} />
             {t && !embedded && (
               <button onClick={() => goTeam(t.team.id)} title={`${t.team.name} 팀 페이지 열기`}
                 className="flex h-8 max-w-[180px] items-center gap-1.5 rounded-[9px] border border-line bg-surface px-2 text-[12.5px] font-medium text-muted hover:bg-tint hover:text-fg">
@@ -193,6 +190,35 @@ function EmptyHint({ name, agent }: { name: string; agent: string }) {
     <div className="py-16 text-center">
       <div className="text-[15px] font-medium">{agent} · {name}</div>
       <div className="mt-1 text-[13px] text-faint">아래에 첫 지시를 입력하세요</div>
+    </div>
+  );
+}
+
+const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k` : String(n));
+
+/** how full the context window is, with a button that compacts the conversation */
+function ContextMeter({ session }: { session: SessionMeta }) {
+  const u = session.usage;
+  const known = !!(u?.contextTokens && u.contextWindow);
+  const pct = known ? Math.min(100, Math.round((u!.contextTokens! / u!.contextWindow!) * 100)) : 0;
+  const busy = session.state === 'running' || session.state === 'starting' || session.state === 'waiting';
+  const r = 6.5, c = 2 * Math.PI * r;
+  const color = pct >= 85 ? 'text-err' : pct >= 65 ? 'text-warn' : 'text-muted';
+  return (
+    <div className="flex h-8 items-center rounded-[9px] border border-line bg-surface text-[12px]">
+      <span className="flex items-center gap-1.5 pl-2 pr-1.5 tabular-nums text-muted"
+        title={known ? `컨텍스트 ${fmtTok(u!.contextTokens!)} / ${fmtTok(u!.contextWindow!)} 토큰 사용 (${pct}%)` : '컨텍스트 사용량은 첫 응답 뒤에 나옵니다'}>
+        <svg width="16" height="16" viewBox="0 0 16 16" className={clsx('-rotate-90', color)}>
+          <circle cx="8" cy="8" r={r} fill="none" stroke="currentColor" strokeOpacity=".2" strokeWidth="2.2" />
+          {known && <circle cx="8" cy="8" r={r} fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeDasharray={`${(pct / 100) * c} ${c}`} />}
+        </svg>
+        <span className="max-sm:hidden">{known ? `${pct}%` : '—'}</span>
+      </span>
+      <button disabled={busy} onClick={() => actions.send(session.id, '/compact')}
+        title={busy ? '작업이 끝나면 압축할 수 있습니다' : '대화를 요약해 컨텍스트 비우기 (/compact)'}
+        className="flex h-full items-center gap-1 border-l border-line px-2 font-medium text-muted hover:bg-tint hover:text-fg disabled:opacity-40 disabled:hover:bg-transparent">
+        <FoldVertical size={13} /><span className="max-sm:hidden">압축</span>
+      </button>
     </div>
   );
 }

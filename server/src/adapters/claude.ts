@@ -301,6 +301,7 @@ function toCommands(list: any[]): SlashCommand[] {
 
 class ClaudeRuntime implements AgentRuntime {
   private q: Query | null = null;
+  private usage: NonNullable<SessionMeta['usage']>;
   private input: InputQueue | null = null;
   private running = false;
   private interrupting = false;
@@ -314,6 +315,19 @@ class ClaudeRuntime implements AgentRuntime {
 
   constructor(private meta: SessionMeta, private sink: AgentSink, private bin?: string, private onRateLimit?: () => void) {
     this.tr = new ClaudeTranslator((b) => this.sink.emit(b));
+    this.usage = { ...(meta.usage ?? {}) };
+  }
+
+  /** how full the context window is; 'summary' uses the last response's usage, so no API call */
+  private async refreshContext() {
+    const q = this.q;
+    if (!q) return;
+    try {
+      const r: any = await q.getContextUsage({ detail: 'summary' });
+      if (!r?.rawMaxTokens && !r?.maxTokens) return;
+      this.usage = { ...this.usage, contextTokens: r.totalTokens, contextWindow: r.rawMaxTokens || r.maxTokens };
+      this.sink.patchMeta({ usage: this.usage });
+    } catch { /* older CLI */ }
   }
 
   private start() {
@@ -381,8 +395,10 @@ class ClaudeRuntime implements AgentRuntime {
             agentSessionId: m.session_id, model: m.model, mode: m.permissionMode,
             slashCommands: (m.slash_commands ?? []).filter((c: string) => !(m.terminal_slash_commands ?? []).includes(c)),
           });
+          this.refreshContext();
         } else if (m.subtype === 'compact_boundary') {
           this.sink.emit({ kind: 'info', text: `대화를 압축했습니다 (${m.compact_metadata?.pre_tokens ?? '?'} 토큰 → 요약)` });
+          setTimeout(() => this.refreshContext(), 500);
         } else if (m.subtype === 'status') {
           if (m.status === 'compacting') this.sink.emit({ kind: 'info', text: '대화를 압축하는 중…' });
           else if (m.compact_result === 'failed') this.sink.emit({ kind: 'info', level: 'warn', text: `압축하지 못했습니다: ${m.compact_error ?? ''}`.trim() });
@@ -422,8 +438,10 @@ class ClaudeRuntime implements AgentRuntime {
         });
         this.running = false;
         this.interrupting = false;
-        this.sink.patchMeta({ usage: { costUsd: this.apiBilled ? m.total_cost_usd : undefined, inputTokens: inTok, outputTokens: usage.output_tokens } });
+        this.usage = { ...this.usage, costUsd: this.apiBilled ? m.total_cost_usd : undefined, inputTokens: inTok, outputTokens: usage.output_tokens };
+        this.sink.patchMeta({ usage: this.usage });
         this.sink.setState(this.pending.size ? 'waiting' : 'idle');
+        this.refreshContext();
         break;
       }
     }

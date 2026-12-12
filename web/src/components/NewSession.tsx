@@ -4,6 +4,8 @@ import { Folder, FolderGit2, ArrowUp, ArrowLeft, History, ChevronRight, Loader2,
 import type { AgentKind, ExistingSession, SessionMeta } from '../../../shared/types';
 import { api, useStore, toast, loadAgents } from '../store';
 import { AgentMark, Button, Modal, Select, relTime, shortPath, agentLabel } from './ui';
+import { effortOptions } from './Composer';
+import { useSlash } from './Slash';
 
 interface DirRes { path: string; parent: string | null; git: boolean; entries: { name: string; dir: boolean; git?: boolean }[] }
 
@@ -62,6 +64,7 @@ export function NewSession({ onCreated, onBack }: { onCreated: (s: SessionMeta) 
   const [cwd, setCwd] = useState(() => localStorage.getItem('cwd') || defaultCwd);
   const [model, setModel] = useState('');
   const [mode, setMode] = useState('');
+  const [effort, setEffort] = useState('');
   const [prompt, setPrompt] = useState('');
   const [picker, setPicker] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -70,7 +73,7 @@ export function NewSession({ onCreated, onBack }: { onCreated: (s: SessionMeta) 
   const info = agents.find((a) => a.agent === agent);
 
   useEffect(() => { if (!localStorage.getItem('cwd') && defaultCwd) setCwd(defaultCwd); }, [defaultCwd]);
-  useEffect(() => { localStorage.setItem('agent', agent); setModel(localStorage.getItem(`model:${agent}`) ?? ''); setMode(''); }, [agent]);
+  useEffect(() => { localStorage.setItem('agent', agent); setModel(localStorage.getItem(`model:${agent}`) ?? ''); setEffort(localStorage.getItem(`effort:${agent}`) ?? ''); setMode(''); }, [agent]);
   useEffect(() => { if (!agents.length) loadAgents(); }, [agents.length]);
 
   const recentDirs = useMemo(() => {
@@ -79,13 +82,24 @@ export function NewSession({ onCreated, onBack }: { onCreated: (s: SessionMeta) 
       .filter((d) => (seen.has(d) ? false : (seen.add(d), true))).slice(0, 6);
   }, [sessions]);
 
-  async function start() {
-    if (!prompt.trim()) { ta.current?.focus(); return; }
+  const efforts = effortOptions(info, agent, model || undefined, effort || undefined);
+  const slash = useSlash({
+    text: prompt, setText: setPrompt,
+    url: `/api/commands?agent=${agent}&cwd=${encodeURIComponent(cwd)}`,
+    onRun: (cmd) => start(cmd),
+    focus: () => ta.current?.focus(),
+  });
+
+  async function start(text = prompt) {
+    if (!text.trim()) { ta.current?.focus(); return; }
     setBusy(true);
     try {
       localStorage.setItem('cwd', cwd);
       localStorage.setItem(`model:${agent}`, model);
-      const s = await api<SessionMeta>('/api/sessions', { json: { agent, cwd, model: model || undefined, mode: mode || undefined, prompt } });
+      localStorage.setItem(`effort:${agent}`, effort);
+      const s = await api<SessionMeta>('/api/sessions', {
+        json: { agent, cwd, model: model || undefined, mode: mode || undefined, effort: (efforts.length && effort) || undefined, prompt: text },
+      });
       setPrompt('');
       onCreated(s);
     } catch (e: any) { toast(e.message, 'error'); }
@@ -151,9 +165,13 @@ export function NewSession({ onCreated, onBack }: { onCreated: (s: SessionMeta) 
         </div>
 
         {tab === 'new' ? (
-          <div className="mt-4 rounded-[18px] border border-line bg-surface shadow-soft focus-within:border-line-strong">
+          <div className="relative mt-4 rounded-[18px] border border-line bg-surface shadow-soft focus-within:border-line-strong">
+            {slash.menu && <div className="absolute left-0 right-0 top-full z-30 mt-1">{slash.menu}</div>}
             <textarea ref={ta} value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={4} autoFocus={window.innerWidth > 768}
-              onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) start(); }}
+              onKeyDown={(e) => {
+                if (slash.onKeyDown(e)) return;
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) start();
+              }}
               placeholder={`${agentLabel(agent)}에게 첫 지시를 적어 주세요`}
               className="block w-full resize-none bg-transparent px-4 pt-3.5 text-[15px] outline-none placeholder:text-faint" />
             <div className="flex flex-wrap items-center gap-1 px-2 pb-2">
@@ -161,10 +179,11 @@ export function NewSession({ onCreated, onBack }: { onCreated: (s: SessionMeta) 
                 <>
                   <Select compact value={mode || info.defaultMode} options={info.modes} onChange={setMode} label="권한" />
                   <Select compact value={model} options={info.models.map((m) => ({ id: m.id, label: m.label, description: m.description }))} onChange={setModel} label="모델" />
+                  {efforts.length > 0 && <Select compact value={effort} options={efforts} onChange={setEffort} label="노력" />}
                 </>
               )}
               <div className="flex-1" />
-              <Button variant="ink" onClick={start} disabled={busy || !prompt.trim() || (info && !info.available)} className="rounded-full">
+              <Button variant="ink" onClick={() => start()} disabled={busy || !prompt.trim() || (info && !info.available)} className="rounded-full">
                 {busy ? <Loader2 size={16} className="animate-spin" /> : null} 시작
               </Button>
             </div>

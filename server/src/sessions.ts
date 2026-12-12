@@ -570,6 +570,7 @@ export class SessionManager {
       title: req.title || (req.prompt ? req.prompt.replace(/\s+/g, ' ').slice(0, 60) : req.resumeId ? '이어온 세션' : '새 세션'),
       cwd: req.cwd,
       model: req.model || undefined,
+      effort: req.effort || undefined,
       mode: req.mode || info.defaultMode,
       agentSessionId: req.resumeId,
       state: 'idle',

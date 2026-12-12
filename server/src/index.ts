@@ -6,7 +6,7 @@ import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { WebSocketServer, WebSocket } from 'ws';
-import type { AgentKind, ClientMsg, CreateSessionReq, ServerMsg } from '../../shared/types.js';
+import type { AgentKind, ClientMsg, CreateSessionReq, ServerMsg, SessionMeta } from '../../shared/types.js';
 import { loadConfig } from './config.js';
 import { Store } from './store.js';
 import { SessionManager } from './sessions.js';
@@ -245,6 +245,14 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     // runs in the background; the client polls GET /api/update for the log
     updater.update(b.target).catch(() => {});
     return json(res, 200, { ok: true });
+  }
+
+  // "/" commands before a session exists (the new-session composer)
+  if (p === '/api/commands' && method === 'GET') {
+    const agent = url.searchParams.get('agent') as AgentKind;
+    const cwd = expandPath(url.searchParams.get('cwd') || cfg.defaultCwd, cfg.defaultCwd);
+    if (!drivers[agent]) return json(res, 400, { error: 'agent?' });
+    return json(res, 200, (await drivers[agent].commands?.({ agent, cwd } as SessionMeta)) ?? []);
   }
 
   if (p === '/api/existing') {
