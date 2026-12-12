@@ -216,6 +216,13 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     if (method === 'DELETE') { sessions.remove(sm[1]); return json(res, 200, { ok: true }); }
   }
 
+  const hm = p.match(/^\/api\/sessions\/([\w-]+)\/held\/([\w-]+)$/);
+  if (hm && method === 'POST') {
+    const b = await readJson<{ deliver: boolean }>(req);
+    await sessions.releaseHeld(hm[1], hm[2], !!b.deliver);
+    return json(res, 200, sessions.get(hm[1]));
+  }
+
   const fm = p.match(/^\/api\/sessions\/([\w-]+)\/forward$/);
   if (fm && method === 'POST') {
     const b = await readJson<{ to: string }>(req);

@@ -35,12 +35,12 @@ function Row({ s, active, onOpen, onMenu, menuOpen }: {
         active ? 'bg-surface shadow-soft' : menuOpen ? 'bg-tint' : 'hover:bg-tint')}>
       <span className="mt-[3px]"><AgentMark agent={s.agent} size={14} /></span>
       <span className="min-w-0 flex-1">
-        <span className={clsx('flex items-center gap-1 truncate pr-6 text-[13.5px]', s.unread || s.pending ? 'font-semibold' : 'font-medium')}>
+        <span className={clsx('flex items-center gap-1 truncate pr-6 text-[13.5px]', s.unread || s.pending || s.held?.length ? 'font-semibold' : 'font-medium')}>
           {s.pinned && <Pin size={11} className="shrink-0 text-faint" />}<span className="truncate">{s.title}</span>
         </span>
         <span className="flex items-center gap-1.5 text-[11.5px] text-faint">
           <StatusDot s={s} className="size-1.5 shrink-0" />
-          <span className={clsx('shrink-0 whitespace-nowrap', s.pending ? 'text-warn' : s.state === 'running' && 'text-ok')}>{stateText(s)}</span>
+          <span className={clsx('shrink-0 whitespace-nowrap', s.pending || s.held?.length ? 'text-warn' : s.state === 'running' && 'text-ok')}>{stateText(s)}</span>
           <span className="shrink-0">·</span>
           {t ? (
             <span className="flex min-w-0 items-center gap-0.5 truncate font-medium text-muted"
@@ -68,7 +68,7 @@ function TeamRow({ t, active, onOpen, onMenu, menuOpen }: { t: Team; active: boo
   const ids = [t.leadId, ...t.members.map((m) => m.sessionId)].filter((x): x is string => !!x && !!sessions[x]);
   const list = ids.map((i) => sessions[i]);
   const busy = list.filter((s) => s.state === 'running' || s.state === 'starting').length;
-  const waiting = list.filter((s) => s.pending > 0 || s.state === 'waiting').length;
+  const waiting = list.filter((s) => s.pending > 0 || s.state === 'waiting' || !!s.held?.length).length;
   const lead = t.leadId ? sessions[t.leadId] : undefined;
   return (
     <div className="group relative">
@@ -125,9 +125,9 @@ export function Sidebar({ currentId, currentTeam, onOpen, onOpenTeam, onNew, onS
     const live = all.filter((s) => !s.archived && !s.pinned);
     return {
       pinned,
-      needs: live.filter((s) => s.pending > 0 || s.state === 'waiting'),
-      active: live.filter((s) => !(s.pending > 0 || s.state === 'waiting') && (s.state === 'running' || s.state === 'starting')),
-      recent: live.filter((s) => !(s.pending > 0 || s.state === 'waiting') && s.state !== 'running' && s.state !== 'starting'),
+      needs: live.filter((s) => s.pending > 0 || s.state === 'waiting' || !!s.held?.length),
+      active: live.filter((s) => !(s.pending > 0 || s.state === 'waiting' || !!s.held?.length) && (s.state === 'running' || s.state === 'starting')),
+      recent: live.filter((s) => !(s.pending > 0 || s.state === 'waiting' || !!s.held?.length) && s.state !== 'running' && s.state !== 'starting'),
       archived: all.filter((s) => s.archived),
     };
   }, [sessions, filter, q]);

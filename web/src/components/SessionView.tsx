@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import clsx from 'clsx';
 import { FoldVertical, ArrowLeft, ArrowDown, GitCompare, MoreHorizontal, Pencil, Archive, ArchiveRestore, Trash2, TerminalSquare, GitBranch, Network, Crown, History, Maximize2, X } from 'lucide-react';
-import { useStore, actions, toast, teamOf, goTeam, goSession } from '../store';
-import type { SessionMeta } from '../../../shared/types';
+import { useStore, actions, toast, teamOf, goTeam, goSession, api } from '../store';
+import type { HeldMessage, SessionMeta } from '../../../shared/types';
 import { Timeline } from './Timeline';
 import { Composer } from './Composer';
 import { SidePanel } from './SidePanel';
@@ -163,6 +163,11 @@ export function SessionView({ id, onBack, embedded }: { id: string; onBack: () =
             </div>
           </div>
         )}
+        {!!session.held?.length && (
+          <div className="mx-auto w-full max-w-[860px] space-y-2 px-4 pb-2 sm:px-8">
+            {session.held.map((h) => <HeldCard key={h.id} session={session} h={h} />)}
+          </div>
+        )}
         <div className="pb-safe">
           <Composer session={session} info={info} />
         </div>
@@ -218,6 +223,34 @@ function ContextMeter({ session }: { session: SessionMeta }) {
         className="flex h-full items-center gap-1 border-l border-line px-2 font-medium text-muted hover:bg-tint hover:text-fg disabled:opacity-40 disabled:hover:bg-transparent">
         <FoldVertical size={13} /><span className="max-sm:hidden">압축</span>
       </button>
+    </div>
+  );
+}
+
+/** a message from another agent waiting for the user: taking it makes this long, idle conversation read everything again */
+function HeldCard({ session, h }: { session: SessionMeta; h: HeldMessage }) {
+  const [busy, setBusy] = useState<'send' | 'drop' | null>(null);
+  const go = async (deliver: boolean) => {
+    setBusy(deliver ? 'send' : 'drop');
+    try { await api(`/api/sessions/${session.id}/held/${h.id}`, { json: { deliver } }); }
+    catch (e: any) { toast(e.message, 'error'); setBusy(null); }
+  };
+  const body = h.text.replace(/^\[[^\]\n]*\]\s*/, '').trim();
+  return (
+    <div className="rounded-[12px] border border-warn/30 bg-warn-soft px-3.5 py-3">
+      <div className="mb-1 flex items-center gap-1.5 text-[12.5px] font-medium text-warn">
+        <Network size={13} className="shrink-0" />{h.from.name}이(가) 보낸 메시지를 보류했습니다
+      </div>
+      <div className="line-clamp-3 whitespace-pre-wrap text-[12.5px] leading-relaxed text-muted">{body}</div>
+      <div className="mt-1.5 text-[11.5px] leading-relaxed text-faint">
+        이 대화는 {Math.round(h.contextTokens / 1000)}k 토큰이고 한 시간 넘게 쉬어서, 받으면 대화 전체를 처음부터 다시 읽습니다(평소 요청 15~20번 몫).
+      </div>
+      <div className="mt-2 flex gap-2">
+        <button disabled={!!busy} onClick={() => go(true)}
+          className="h-8 rounded-[9px] bg-ink px-3 text-[12.5px] font-medium text-ink-fg hover:bg-ink-hover disabled:opacity-50">{busy === 'send' ? '보내는 중…' : '보내기'}</button>
+        <button disabled={!!busy} onClick={() => go(false)}
+          className="h-8 rounded-[9px] px-3 text-[12.5px] font-medium text-muted hover:bg-tint hover:text-fg disabled:opacity-50">버리기</button>
+      </div>
     </div>
   );
 }

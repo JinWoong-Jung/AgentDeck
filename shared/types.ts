@@ -5,6 +5,9 @@ export type AgentKind = 'claude' | 'codex';
 
 export type SessionState = 'starting' | 'idle' | 'running' | 'waiting' | 'error' | 'stopped';
 
+/** a team message not delivered yet: receiving it would make the agent read its whole conversation again */
+export interface HeldMessage { id: string; from: { id: string; name: string }; text: string; at: number; contextTokens: number; labeled?: boolean }
+
 export interface SessionMeta {
   id: string;
   agent: AgentKind;
@@ -28,6 +31,8 @@ export interface SessionMeta {
   gitBranch?: string;
   usage?: { inputTokens?: number; outputTokens?: number; costUsd?: number; contextTokens?: number; contextWindow?: number };
   slashCommands?: string[];
+  /** messages from other agents kept until the user lets them through: this conversation is long and its cache has expired */
+  held?: HeldMessage[];
   /** pinned to the top of the session list */
   pinned?: boolean;
   /** when turns made outside AgentDeck (e.g. the same conversation in a terminal) last showed up */

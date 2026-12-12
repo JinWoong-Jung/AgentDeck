@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
-import type {
+import type { HeldMessage,
   AgentKind, CreateSessionReq, NotifyKind, EventBody, ServerMsg, SessionMeta, SlashCommand, Team, TeamMemberRef, TimelineEvent,
 } from '../../shared/types.js';
 import type { AgentDriver, AgentRuntime, AgentSink, Attachment, PermissionAnswer, TeamApi, TeamMember } from './adapters/base.js';
@@ -22,6 +22,9 @@ function gitBranch(cwd: string): Promise<string | undefined> {
 }
 
 const WAIT_MS = 10 * 60_000;
+/** a team message to a conversation at least this long, idle past the prompt cache (1 hour), waits for the user */
+const HOLD_MIN_CONTEXT = 80_000;
+const HOLD_IDLE_MS = 55 * 60_000;
 const SYNC_MS = 2000;
 
 interface SyncState {
@@ -327,7 +330,10 @@ export class SessionManager {
             : `${other.title}에게는 일을 맡길 수 없습니다. 내가 바로 맡길 수 있는 팀원: ${mine.map((m) => m.title).join(', ') || '없음'}`);
         }
         const ended = wait ? this.waitTurnEnd(to.id, WAIT_MS) : null;
-        await this.send(to.id, message, [], { id, name: me.title });
+        if (await this.send(to.id, message, [], { id, name: me.title }) === 'held') {
+          this.reportTo.set(to.id, id);
+          return `${to.title}는 오래 쉬고 있는 긴 대화라, 사용자가 확인한 뒤에 전달됩니다. 결과를 기다리지 말고 지금까지 한 일로 답하세요. 전달되어 끝나면 결과가 자동 보고됩니다.`;
+        }
         if (!ended) {
           this.reportTo.set(to.id, id);
           return `${to.title}에게 보냈습니다. 작업이 끝나면 결과가 새 메시지로 자동 보고됩니다.`;
@@ -343,8 +349,11 @@ export class SessionManager {
         const me = self()!;
         const manager = this.managerOf(id);
         if (!manager) throw new Error('보고할 상위 에이전트가 없습니다');
-        await this.send(manager, message, [], { id, name: me.title });
-        return `${this.store.get(manager)?.title ?? '상위 에이전트'}에게 보고했습니다.`;
+        const name = this.store.get(manager)?.title ?? '상위 에이전트';
+        if (await this.send(manager, message, [], { id, name: me.title }) === 'held') {
+          return `${name}는 오래 쉬고 있는 긴 대화라, 보고는 사용자가 확인한 뒤에 전달됩니다. 답을 기다리지 말고 사용자에게 바로 정리해 답하세요.`;
+        }
+        return `${name}에게 보고했습니다.`;
       },
     };
   }
@@ -367,7 +376,7 @@ export class SessionManager {
     this.reportLog.set(leadId, log);
     const label = status === 'completed' ? '완료' : status === 'interrupted' ? '중단됨' : '실패';
     const body = `[${sub.title} 보고 · ${label}]\n\n${this.lastReply(subId) || '(답변 없음)'}`;
-    this.send(leadId, body, [], { id: subId, name: sub.title }).catch(() => {});
+    this.send(leadId, body, [], { id: subId, name: sub.title }, { labeled: true }).catch(() => {});
   }
 
   /** forward a member's latest reply to another session (manual bridge from the team view) */
@@ -376,7 +385,8 @@ export class SessionManager {
     if (!from || !this.store.get(toId)) throw new Error('no such session');
     const text = this.lastReply(fromId);
     if (!text) throw new Error('전달할 답변이 없습니다');
-    await this.send(toId, `[${from.title}의 결과]\n\n${text}`, [], { id: fromId, name: from.title });
+    // the user forwards it by hand: no need to ask again
+    await this.send(toId, `[${from.title}의 결과]\n\n${text}`, [], { id: fromId, name: from.title }, { labeled: true, force: true });
   }
 
   private notifyTeamChange(ids: Iterable<string | undefined>) {
@@ -604,9 +614,46 @@ export class SessionManager {
     return this.store.get(meta.id)!;
   }
 
-  async send(id: string, text: string, imageIds: string[], from?: { id: string; name: string }) {
+  /**
+   * Context size when a message from another agent should wait for the user: the conversation is long and
+   * idle past the prompt cache, so taking the message means reading all of it again at full price.
+   */
+  private coldContext(meta: SessionMeta): number | null {
+    if (meta.state === 'running' || meta.state === 'waiting') return null;
+    const ctx = meta.usage?.contextTokens ?? 0;
+    if (ctx < HOLD_MIN_CONTEXT) return null;
+    const evs = this.store.events(meta.id);
+    const last = evs.length ? evs[evs.length - 1].ts : meta.updatedAt;
+    return Date.now() - last > HOLD_IDLE_MS ? ctx : null;
+  }
+
+  /** let a held message through, or drop it */
+  async releaseHeld(id: string, heldId: string, deliver: boolean) {
+    const meta = this.store.get(id);
+    const h = meta?.held?.find((x) => x.id === heldId);
+    if (!meta || !h) throw new Error('보류된 메시지가 없습니다');
+    this.update(id, { held: meta.held!.filter((x) => x.id !== heldId) });
+    if (deliver) await this.send(id, h.text, [], h.from, { force: true, labeled: h.labeled });
+    else {
+      this.emit(id, { kind: 'info', text: `${h.from.name}이(가) 보낸 메시지를 버렸습니다` });
+      // nobody is waiting for a reply that will not come
+      if (this.reportTo.get(id) === h.from.id) this.reportTo.delete(id);
+    }
+  }
+
+  async send(id: string, text: string, imageIds: string[], from?: { id: string; name: string }, opts: { force?: boolean; labeled?: boolean } = {}): Promise<'sent' | 'held'> {
     const meta = this.store.get(id);
     if (!meta) throw new Error('no such session');
+    if (from && !opts.force) {
+      const ctx = this.coldContext(meta);
+      if (ctx) {
+        const held: HeldMessage = { id: randomUUID(), from, text, at: Date.now(), contextTokens: ctx, labeled: opts.labeled };
+        this.update(id, { held: [...(meta.held ?? []), held] });
+        this.emit(id, { kind: 'info', level: 'warn', text: `${from.name}이(가) 보낸 메시지를 보류했습니다. 이 대화(${Math.round(ctx / 1000)}k 토큰)는 한 시간 넘게 쉬어서, 받으면 처음부터 다시 읽습니다.` });
+        console.log(`[team] held a message from ${from.name} to ${meta.title} (${Math.round(ctx / 1000)}k context, idle)`);
+        return 'held';
+      }
+    }
     const images = imageIds.map((u) => this.resolveUpload(u)).filter((a): a is Attachment => !!a);
     const queued = meta.state === 'running' || meta.state === 'waiting';
     this.emit(id, { kind: 'user_message', text, images: imageIds.length ? imageIds : undefined, queued: queued || undefined, from });
@@ -615,11 +662,12 @@ export class SessionManager {
     if (meta.archived) this.update(id, { archived: false });
     this.markOwn(id);
     const rt = this.runtime(id);
-    if (!from && !images.length && text.startsWith('/') && await this.slashCommand(id, rt, text)) return;
-    rt.send(this.withSender(id, text, from), images).catch((e) => {
+    if (!from && !images.length && text.startsWith('/') && await this.slashCommand(id, rt, text)) return 'sent';
+    rt.send(opts.labeled ? text : this.withSender(id, text, from), images).catch((e) => {
       this.emit(id, { kind: 'info', level: 'error', text: `전송 실패: ${e?.message ?? e}` });
       this.sinkFor(id).setState('error');
     });
+    return 'sent';
   }
 
   /** "/model x" is handled here so the session's model stays in sync; other commands go to the agent */
@@ -647,7 +695,7 @@ export class SessionManager {
 
   /** tell the agent who a team message is from; the user sees the sender in the UI already */
   private withSender(id: string, text: string, from?: { id: string; name: string }): string {
-    if (!from || text.startsWith('[')) return text;
+    if (!from) return text;
     const manager = this.managerOf(id);
     if (manager && from.id === manager) {
       const role = this.ref(id)?.role;

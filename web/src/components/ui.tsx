@@ -50,6 +50,7 @@ export function StatusDot({ s, className }: { s: Pick<SessionMeta, 'state' | 'pe
 
 export function stateText(s: SessionMeta) {
   if (s.pending > 0 || s.state === 'waiting') return '응답 필요';
+  if (s.held?.length) return '팀 메시지 보류';
   if (s.state === 'running' || s.state === 'starting') return '작업 중';
   if (s.state === 'error') return '오류';
   if (s.externalAt && Date.now() - s.externalAt < 30_000) return '터미널에서 진행 중';
