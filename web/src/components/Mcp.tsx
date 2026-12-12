@@ -5,6 +5,7 @@ import clsx from 'clsx';
 import type { AgentKind, McpAuthFlow, McpEntry, McpLive } from '../../../shared/types';
 import { api, toast } from '../store';
 import { AgentMark, Button, Modal, agentLabel } from './ui';
+import { BrandIcon, brandOf } from './brands';
 
 interface Preset {
   name: string; label: string; url: string; desc: string;
@@ -156,7 +157,7 @@ export function McpTab() {
             const b = busy === `preset:${p.name}`;
             return (
               <div key={p.name} className="flex items-center gap-2.5 rounded-ctl border border-line px-3 py-2.5">
-                <span className="grid size-8 shrink-0 place-items-center rounded-[9px] bg-tint text-[13px] font-semibold text-muted">{p.label[0]}</span>
+                <BrandIcon brand={p.name} />
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-[13.5px] font-medium">{p.label}</div>
                   <div className="truncate text-[12px] text-faint">{p.desc}</div>
@@ -216,7 +217,8 @@ export function McpTab() {
               const signedIn = m.type !== 'stdio' && (st === 'signed-in' || st === 'connected');
               return (
                 <div key={m.name} className="flex items-center gap-3 px-3.5 py-2.5">
-                  <Plug size={15} className={m.enabled ? 'text-muted' : 'text-faint/60'} />
+                  {brandOf(m.name, m.target) ? <BrandIcon brand={brandOf(m.name, m.target)!} size={24} className={clsx('rounded-[7px]', !m.enabled && 'opacity-50')} />
+                    : <Plug size={15} className={clsx('mx-[4.5px]', m.enabled ? 'text-muted' : 'text-faint/60')} />}
                   <div className="min-w-0 flex-1">
                     <div className={clsx('flex items-center gap-1.5 text-[13.5px] font-medium', !m.enabled && 'text-faint')}>
                       <span className="truncate">{m.name}</span>
@@ -243,7 +245,7 @@ export function McpTab() {
             })}
             {connectors.map((c) => (
               <div key={c.name} className="flex items-center gap-3 px-3.5 py-2.5">
-                <Plug size={15} className="text-muted" />
+                {brandOf(c.name, c.url) ? <BrandIcon brand={brandOf(c.name, c.url)!} size={24} className="rounded-[7px]" /> : <Plug size={15} className="mx-[4.5px] text-muted" />}
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 text-[13.5px] font-medium">
                     <span className="truncate">{c.name}</span><Badge tone="mute">claude.ai 커넥터</Badge><StateBadge s={c.status} error={c.error} />
