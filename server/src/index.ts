@@ -18,9 +18,15 @@ import { Push } from './push.js';
 import { expandPath, gitStatus, listDir, readText } from './fsapi.js';
 import { Updater } from './updater.js';
 import { setToolsDir } from './bins.js';
+import { PrefsStore } from './prefs.js';
+import { captureConsole, recentLog } from './logbuf.js';
+import { McpManager, getMemory, getPermissions, setMemory, setPermissions } from './agentconfig.js';
+import { networkInterfaces } from 'node:os';
 
+captureConsole();
 const cfg = loadConfig();
 setToolsDir(cfg.dataDir);
+const prefs = new PrefsStore(cfg.dataDir);
 const store = new Store(cfg.dataDir);
 const uploadsDir = join(cfg.dataDir, 'uploads');
 mkdirSync(uploadsDir, { recursive: true, mode: 0o700 });
@@ -29,6 +35,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 // dist/server/src -> project root; src -> project root
 const root = [resolve(here, '../../../..'), resolve(here, '../..')].find((p) => existsSync(join(p, 'web'))) ?? process.cwd();
 const webDist = join(root, 'web', 'dist');
+const STARTED_AT = Date.now();
 const VERSION: string = (() => { try { return JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version; } catch { return '0.0.0'; } })();
 
 const claudeDriver = new ClaudeDriver(cfg.claudeBin);
@@ -66,11 +73,14 @@ function resolveUpload(id: string): Attachment | undefined {
 
 const push = new Push(cfg);
 push.isWatched = (sid) => [...clients].some((c) => c.visible && c.focus === sid);
+push.allows = (kind) => prefs.allows(kind);
 const sessions = new SessionManager(store, drivers, broadcast, push, resolveUpload);
 const updater = new Updater(root, realDrivers, (k) => sessions.reloadAgent(k), () => restartSelf());
 // a new login: running CLIs start again (after their turn) with it
 claudeDriver.onAuthChange = () => sessions.reloadAgent('claude');
 codexDriver.onAuthChange = () => sessions.reloadAgent('codex');
+const mcp = new McpManager(cfg.dataDir, { claude: () => claudeDriver.cliPath(), codex: () => codexDriver.cliPath() },
+  (k, v) => codexDriver.configWrite(k, v));
 
 // ---------------- auth ----------------
 const tokenHash = createHash('sha256').update(cfg.token).digest('hex');
@@ -255,6 +265,55 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     if (am[2] === 'cancel') { d.cancelLogin?.(); return json(res, 200, { ok: true }); }
     await d.logout?.();
     return json(res, 200, { ok: true });
+  }
+
+  // ---- preferences shared by every device ----
+  if (p === '/api/prefs' && method === 'GET') return json(res, 200, prefs.value);
+  if (p === '/api/prefs' && method === 'PUT') return json(res, 200, prefs.set(await readJson(req)));
+
+  // ---- the agents' own settings ----
+  if (p === '/api/agent-config/permissions') {
+    if (method === 'PUT') return json(res, 200, setPermissions(await readJson(req)));
+    return json(res, 200, getPermissions());
+  }
+  if (p === '/api/agent-config/memory') {
+    const agent = url.searchParams.get('agent') === 'codex' ? 'codex' : 'claude';
+    const scope = url.searchParams.get('scope') === 'project' ? 'project' : 'global';
+    const cwd = url.searchParams.get('cwd') ? expandPath(url.searchParams.get('cwd')!, cfg.defaultCwd) : undefined;
+    if (method === 'PUT') return json(res, 200, setMemory(agent, scope, (await readJson<{ content: string }>(req)).content ?? '', cwd));
+    return json(res, 200, getMemory(agent, scope, cwd));
+  }
+  const mm = p.match(/^\/api\/agent-config\/mcp\/(claude|codex)(?:\/([\w.-]+))?$/);
+  if (mm) {
+    const agent = mm[1] as AgentKind, name = mm[2];
+    if (method === 'GET' && !name) return json(res, 200, await mcp.list(agent));
+    if (method === 'POST' && !name) { await mcp.add(agent, await readJson(req)); return json(res, 200, await mcp.list(agent)); }
+    if (method === 'DELETE' && name) { await mcp.remove(agent, name); return json(res, 200, await mcp.list(agent)); }
+    if (method === 'PUT' && name) { await mcp.setEnabled(agent, name, !!(await readJson<{ enabled: boolean }>(req)).enabled); return json(res, 200, await mcp.list(agent)); }
+  }
+
+  // ---- server: log, restart, pairing another device ----
+  if (p === '/api/server/log') return json(res, 200, { lines: recentLog(Number(url.searchParams.get('n')) || 300), pid: process.pid, startedAt: STARTED_AT, version: VERSION });
+  if (p === '/api/server/restart' && method === 'POST') {
+    json(res, 200, { ok: true });
+    console.log('설정에서 서버를 다시 시작합니다');
+    setTimeout(restartSelf, 300);
+    return;
+  }
+  if (p === '/api/pair') {
+    const urls: { url: string; label: string }[] = [];
+    const add = (u: string, label: string) => { u = u.replace(/\/+$/, ''); if (u && !urls.some((x) => x.url === u)) urls.push({ url: u, label }); };
+    if (prefs.value.publicUrl) add(prefs.value.publicUrl, '저장한 주소');
+    const host = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '');
+    const proto = String(req.headers['x-forwarded-proto'] ?? (host.endsWith('.ts.net') ? 'https' : 'http'));
+    if (host && !/^(localhost|127\.|\[::1\])/.test(host)) add(`${proto}://${host}`, '지금 접속한 주소');
+    for (const list of Object.values(networkInterfaces())) {
+      for (const a of list ?? []) {
+        if (a.family !== 'IPv4' || a.internal) continue;
+        add(`http://${a.address}:${cfg.port}`, a.address.startsWith('100.') ? 'Tailscale IP' : '같은 네트워크');
+      }
+    }
+    return json(res, 200, { token: cfg.token, urls });
   }
 
   // ---- updates ----

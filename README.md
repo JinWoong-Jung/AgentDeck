@@ -39,7 +39,9 @@ claude.ai/code처럼 세션을 만들고, 진행 상황을 실시간으로 보�
 - **변경 줄에 메모**: 변경사항 패널에서 diff 줄을 눌러 메모를 남기고, 모은 메모를 이 세션이나 다른 세션(예: 검토 담당)에게 한 번에 보냅니다.
 - **사용량**: 왼쪽 아래에 Claude·Codex 요금제 한도(5시간, 주간)의 사용량 또는 남은 양과 초기화까지 남은 시간이 보입니다.
 - 이미지 첨부(붙여넣기, 드래그)
-- 휴대폰 홈 화면 앱(PWA)과 **푸시 알림**(승인 요청, 작업 완료)
+- 휴대폰 홈 화면 앱(PWA)과 **푸시 알림**(승인 요청, 작업 완료, 오류, 팀원 보고. 종류별로 끄고 켜며 방해 금지 시간도 정할 수 있습니다)
+- **계정**: 왼쪽 아래에서 서버의 Claude·Codex 계정과 요금제를 보고, 로그인·로그아웃합니다. Claude는 브라우저에서 받은 코드를 붙여 넣고, Codex는 기기 코드로 로그인합니다.
+- **설정 창**: 새 세션 기본값(에이전트·폴더·모델·노력·권한 모드), Claude 권한 규칙(허용·묻기·거부), CLAUDE.md·AGENTS.md(전역·프로젝트), MCP 서버 추가·끄기·삭제, 휴대폰 연결 QR, 서버 로그와 다시 시작. [아래 참고](#설정-창)
 - **팀 페이지**: 열려 있는 세션들로 팀을 만들어 메인 에이전트와 서브에이전트(Claude·Codex 섞어서)로 묶고, 일을 나눠 맡기는 과정을 한 화면에서 봅니다. [아래 참고](#팀-메인-에이전트와-서브에이전트)
 - **업데이트**: 설정에서 AgentDeck 서버, Claude Code, Codex, Mac 앱을 버튼으로 업데이트합니다. [아래 참고](#업데이트)
 - 라이트/다크 테마: 왼쪽 위 해/달 버튼으로 바로 바꿉니다. Mac 앱에서는 모든 창이 함께 바뀝니다.
@@ -109,8 +111,8 @@ cd desktop && npm install && npm run dist
 ### 요구 사항
 
 - Linux 서버, Node.js 20 이상, git
-- 서버에 로그인된 Claude Code: `claude` 실행 후 `/login`, 또는 `ANTHROPIC_API_KEY` 설정
-- 서버에 로그인된 Codex: `codex login`
+- 서버에 로그인된 Claude Code: `claude` 실행 후 `/login`, 또는 `ANTHROPIC_API_KEY` 설정 (AgentDeck 왼쪽 아래 계정 메뉴에서 해도 됩니다)
+- 서버에 로그인된 Codex: `codex login` (마찬가지로 계정 메뉴에서 가능)
 - (권장) `bubblewrap`: Codex 샌드박스용. `sudo apt install bubblewrap`
 - 서버와 휴대폰·노트북에 [Tailscale](https://tailscale.com)
 
@@ -191,6 +193,24 @@ conda나 pyenv 같은 환경이 필요하면 유닛 파일의 `Environment=PATH=
 
 `CLAUDE_BIN`, `CODEX_BIN`을 정하지 않으면 서버에 설치된 `claude`·`codex`, 설정에서 업데이트해 받은 사본(`~/.agentdeck/tools`), AgentDeck에 들어 있는 버전 중 가장 새것을 씁니다. 같으면 서버에 설치된 것을 씁니다. 그래서 CLI가 업데이트되면 새 세션부터 바로 새 버전이 쓰입니다.
 
+### 설정 창
+
+왼쪽 위 톱니바퀴나 왼쪽 아래 계정 메뉴에서 엽니다. 에이전트 설정은 CLI가 쓰는 파일을 그대로 고치므로 터미널에서 쓰는 `claude`·`codex`에도 똑같이 적용되고, 새 세션부터 반영됩니다.
+
+| 탭 | 하는 일 | 저장 위치 |
+|---|---|---|
+| 계정 | Claude·Codex 로그인·로그아웃, CLI 상태 | `~/.claude`, `~/.codex` |
+| 새 세션 | 처음 고를 에이전트·폴더·모델·노력·권한 모드 (비워 두면 마지막 사용값) | `~/.agentdeck/prefs.json` |
+| 알림 | 승인·완료·오류·팀원 보고별 켜기, 소리, 방해 금지 시간 | `~/.agentdeck/prefs.json` |
+| 권한 규칙 | Claude의 `permissions.allow/ask/deny` | `~/.claude/settings.json` |
+| 지침 파일 | 전역 또는 프로젝트의 CLAUDE.md, AGENTS.md | `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `<폴더>/…` |
+| MCP | MCP 서버 목록, 추가(명령 또는 URL), 끄기, 삭제 | `~/.claude.json`(사용자 범위), `~/.codex/config.toml` |
+| 기기 연결 | 접속 주소와 로그인 QR. 휴대폰으로 찍으면 바로 로그인됩니다 | `~/.agentdeck/prefs.json` |
+| 업데이트 | 아래 참고 | |
+| 서버 | 최근 로그(토큰은 가려짐), 다시 시작 | |
+
+Claude에는 사용자 MCP 서버를 끄는 설정이 없어서, 끄면 그 설정을 `~/.agentdeck/mcp-disabled-claude.json`에 보관하고 Claude에서는 지웠다가 켤 때 되돌립니다. QR과 링크에는 접속 토큰이 들어 있으니 비밀번호처럼 다루세요.
+
 ## 업데이트
 
 **설정 → 업데이트**에서 버튼으로 합니다.
@@ -219,6 +239,9 @@ server/src/
   sessions.ts             세션 수명주기, 이벤트 저장·브로드캐스트, 알림, 팀, 터미널 동기화
   store.ts                ~/.agentdeck/sessions.json, teams.json, events/<id>.jsonl
   bins.ts, updater.ts     claude·codex 실행 파일 고르기, 업데이트
+  prefs.ts                기기 공통 설정(새 세션 기본값, 알림)
+  agentconfig.ts          권한 규칙, CLAUDE.md·AGENTS.md, MCP 편집
+  logbuf.ts               설정 → 서버에 보여 줄 최근 로그
   adapters/claude.ts      Claude Agent SDK → 공통 이벤트
   adapters/codex.ts       codex app-server(JSON-RPC, stdio) → 공통 이벤트
   adapters/fake.ts        개발용 가짜 에이전트 (AGENTDECK_FAKE_AGENTS=1)

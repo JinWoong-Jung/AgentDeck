@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type {
-  AgentInfo, AgentUsage, ClientMsg, EventBody, PermissionChoice, ServerMsg, SessionMeta, Team, TimelineEvent,
+  AgentInfo, AgentUsage, ClientMsg, EventBody, NotifyKind, PermissionChoice, Prefs, ServerMsg, SessionMeta, Team, TimelineEvent,
 } from '../../shared/types';
 
 export type LiveEvent = EventBody & { ts?: number };
@@ -25,6 +25,7 @@ interface State {
   defaultCwd: string;
   home: string;
   vapidKey: string;
+  prefs: Prefs;
   currentId: string | null;
   toast: { text: string; kind: 'info' | 'error' } | null;
 }
@@ -40,6 +41,7 @@ export const useStore = create<State>(() => ({
   defaultCwd: '~',
   home: '',
   vapidKey: '',
+  prefs: { defaults: {}, notify: { approval: true, done: true, error: true, team: true, sound: true, quiet: { enabled: false, from: '23:00', to: '08:00' } } },
   currentId: null,
   toast: null,
 }));
@@ -73,6 +75,7 @@ export async function boot() {
     set({ authed: true, defaultCwd: me.defaultCwd, home: me.home, vapidKey: me.vapidKey });
     connect();
     loadAgents();
+    api<Prefs>('/api/prefs').then((prefs) => set({ prefs })).catch(() => {});
   } catch {
     set({ authed: false });
   }
@@ -194,19 +197,38 @@ function onServer(msg: ServerMsg) {
   }
 }
 
+export async function savePrefs(patch: Partial<Prefs>) {
+  const prefs = await api<Prefs>('/api/prefs', { method: 'PUT', json: patch });
+  set({ prefs });
+  return prefs;
+}
+
+function inQuiet(from: string, to: string) {
+  const m = (x: string) => { const [h, mm] = x.split(':').map((v) => parseInt(v, 10) || 0); return h * 60 + mm; };
+  const d = new Date(), t = d.getHours() * 60 + d.getMinutes(), a = m(from), b = m(to);
+  return a === b ? false : a < b ? t >= a && t < b : t >= a || t < b;
+}
+
+/** whether this device should show a notification of this kind right now */
+export function notifyAllowed(kind: NotifyKind) {
+  const n = get().prefs.notify;
+  return !!n[kind] && !(n.quiet.enabled && inQuiet(n.quiet.from, n.quiet.to));
+}
+
 // In the Mac app there is no service worker push, so use plain notifications.
 const isDesktop = !!(window as any).agentdeck?.desktop;
 function desktopNotify(prev: SessionMeta | undefined, next: SessionMeta) {
   if (!isDesktop || !prev || typeof Notification === 'undefined') return;
   const watching = document.visibilityState === 'visible' && document.hasFocus() && get().currentId === next.id;
   if (watching) return;
-  let body = '';
-  if (next.pending > prev.pending) body = '승인이 필요해요';
-  else if (prev.state === 'running' && next.state === 'idle') body = '작업을 마쳤어요';
-  else if (prev.state !== 'error' && next.state === 'error') body = '오류로 멈췄어요';
-  if (!body) return;
+  let body = '', kind: NotifyKind = 'done';
+  const inTeam = Object.values(get().teams).some((t) => t.leadId !== next.id && t.members.some((m) => m.sessionId === next.id));
+  if (next.pending > prev.pending) { body = '승인이 필요해요'; kind = 'approval'; }
+  else if (prev.state === 'running' && next.state === 'idle') { body = '작업을 마쳤어요'; kind = inTeam ? 'team' : 'done'; }
+  else if (prev.state !== 'error' && next.state === 'error') { body = '오류로 멈췄어요'; kind = 'error'; }
+  if (!body || !notifyAllowed(kind)) return;
   const show = () => {
-    const n = new Notification(next.title || 'AgentDeck', { body, tag: next.id, silent: false });
+    const n = new Notification(next.title || 'AgentDeck', { body, tag: next.id, silent: !get().prefs.notify.sound });
     n.onclick = () => { window.focus(); goSession(next.id); };
   };
   if (Notification.permission === 'granted') show();

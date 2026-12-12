@@ -86,7 +86,7 @@ export function AccountBar({ onSettings }: { onSettings: () => void }) {
   );
 }
 
-function AccountRow({ agent, a, onLogin }: { agent: AgentKind; a?: AccountState; onLogin: () => void }) {
+export function AccountRow({ agent, a, onLogin }: { agent: AgentKind; a?: AccountState; onLogin: () => void }) {
   const [busy, setBusy] = useState(false);
   async function logout() {
     if (!confirm(`${agentLabel(agent)}에서 로그아웃할까요? 이 서버의 ${agent === 'claude' ? 'Claude' : 'Codex'} 세션들이 로그인 전까지 동작하지 않습니다.`)) return;

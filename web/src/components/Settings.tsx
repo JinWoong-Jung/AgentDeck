@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bell, BellOff, LogOut, Send, RefreshCw, Loader2, Download, Laptop } from 'lucide-react';
+import {
+  Bell, BellOff, LogOut, Send, RefreshCw, Loader2, Download, Laptop, User, SquarePlus, ShieldCheck, FileText, Plug,
+  Smartphone, Server, Folder, Trash2, Plus, Copy, X, Power,
+} from 'lucide-react';
 import clsx from 'clsx';
-import type { UpdateStatus, VersionInfo } from '../../../shared/types';
-import { api, disablePush, enablePush, loadAgents, pushState, toast, useStore } from '../store';
-import { AgentMark, Button, Modal, agentLabel } from './ui';
+import QRCode from 'qrcode';
+import type { AgentDefaults, AgentKind, Prefs, UpdateStatus, VersionInfo } from '../../../shared/types';
+import { api, disablePush, enablePush, loadAgents, pushState, savePrefs, toast, useStore } from '../store';
+import { AgentMark, Button, Modal, Select, agentLabel, shortPath } from './ui';
+import { AccountRow, LoginDialog, loadAccounts, useAccounts } from './Account';
+import { FolderPicker } from './NewSession';
+import { effortOptions } from './Composer';
 
 const newer = (a?: string, b?: string) => {
   if (!a || !b) return false;
@@ -112,15 +119,175 @@ function UpdateSection({ open }: { open: boolean }) {
   );
 }
 
-export function SettingsModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+// ---------- small pieces ----------
+
+function Switch({ on, onChange, disabled }: { on: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+  return (
+    <button type="button" role="switch" aria-checked={on} disabled={disabled} onClick={() => onChange(!on)}
+      className={clsx('relative h-[22px] w-[38px] shrink-0 rounded-full transition-colors disabled:opacity-40', on ? 'bg-ink' : 'bg-line-strong')}>
+      <span className={clsx('absolute top-[3px] size-4 rounded-full bg-surface shadow transition-all', on ? 'left-[19px]' : 'left-[3px]')} />
+    </button>
+  );
+}
+
+function Section({ title, hint, children, right }: { title: string; hint?: React.ReactNode; children: React.ReactNode; right?: React.ReactNode }) {
+  return (
+    <section className="mb-6 last:mb-0">
+      <div className="mb-2 flex items-end gap-2">
+        <h3 className="text-[13px] font-semibold text-muted">{title}</h3>
+        <div className="ml-auto">{right}</div>
+      </div>
+      {children}
+      {hint && <p className="mt-2 text-[12px] leading-relaxed text-faint">{hint}</p>}
+    </section>
+  );
+}
+
+function Row({ title, sub, children }: { title: React.ReactNode; sub?: React.ReactNode; children?: React.ReactNode }) {
+  return (
+    <div className="flex items-center gap-3 px-3.5 py-2.5">
+      <div className="min-w-0 flex-1">
+        <div className="text-[13.5px] font-medium">{title}</div>
+        {sub && <div className="text-[12px] leading-snug text-faint">{sub}</div>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+const box = 'divide-y divide-line rounded-ctl border border-line';
+const input = 'h-9 w-full rounded-[9px] border border-line bg-bg px-2.5 text-[13px] outline-none focus:border-line-strong';
+
+function AgentTabs({ value, onChange }: { value: AgentKind; onChange: (a: AgentKind) => void }) {
+  return (
+    <div className="mb-3 inline-flex rounded-[10px] border border-line p-0.5">
+      {(['claude', 'codex'] as const).map((a) => (
+        <button key={a} onClick={() => onChange(a)}
+          className={clsx('flex items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-[13px] font-medium', value === a ? 'bg-tint text-fg' : 'text-faint hover:text-fg')}>
+          <AgentMark agent={a} size={14} />{agentLabel(a)}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+// ---------- 계정 ----------
+
+function AccountTab() {
+  const list = useAccounts();
   const agents = useStore((s) => s.agents);
+  const [login, setLogin] = useState<AgentKind | null>(null);
+  useEffect(() => { loadAccounts(); }, []);
+  return (
+    <>
+      <Section title="에이전트 계정" hint={<>서버에 로그인된 계정(<code>~/.claude</code>, <code>~/.codex</code>)을 모든 기기가 함께 씁니다. 바꾸면 열려 있는 세션도 새 계정으로 이어집니다.</>}>
+        <div className={clsx(box, 'p-1')}>
+          {(['claude', 'codex'] as const).map((k) => (
+            <AccountRow key={k} agent={k} a={list?.find((x) => x.agent === k)} onLogin={() => setLogin(k)} />
+          ))}
+        </div>
+      </Section>
+      <Section title="CLI 상태">
+        <div className={box}>
+          {agents.map((a) => (
+            <div key={a.agent} className="flex items-center gap-3 px-3.5 py-2.5 text-[13.5px]">
+              <AgentMark agent={a.agent} />
+              <span className="font-medium">{agentLabel(a.agent)}</span>
+              <span className={clsx('ml-auto text-[12.5px]', a.available ? 'text-ok' : 'text-err')}>
+                {a.available ? `사용 가능${a.version ? ` · v${a.version}` : ''}` : a.error ?? '사용 불가'}
+              </span>
+            </div>
+          ))}
+        </div>
+      </Section>
+      <Section title="이 기기">
+        <Button variant="outline" onClick={async () => { await api('/api/logout', { method: 'POST' }); location.reload(); }}>
+          <LogOut size={15} /> 이 기기에서 AgentDeck 로그아웃
+        </Button>
+      </Section>
+      {login && <LoginDialog agent={login} onClose={() => { setLogin(null); loadAccounts(); }} />}
+    </>
+  );
+}
+
+// ---------- 새 세션 ----------
+
+const LAST = '__last';
+
+function DefaultsTab() {
+  const prefs = useStore((s) => s.prefs);
+  const agents = useStore((s) => s.agents);
+  const home = useStore((s) => s.home);
+  const defaultCwd = useStore((s) => s.defaultCwd);
+  const [picker, setPicker] = useState(false);
+  const d = prefs.defaults;
+  const save = (patch: Partial<Prefs['defaults']>) => savePrefs({ defaults: { ...d, ...patch } }).catch((e) => toast(e.message, 'error'));
+  const setAgentDef = (agent: AgentKind, k: keyof AgentDefaults, v: string) => {
+    const cur = { ...(d[agent] ?? {}) };
+    if (v === LAST) delete cur[k]; else cur[k] = v;
+    save({ [agent]: cur });
+  };
+
+  return (
+    <>
+      <Section title="기본으로 고를 것" hint="‘마지막 사용’은 이 기기에서 지난번에 고른 값을 그대로 씁니다. 여기서 정한 값은 모든 기기에 적용되고, 새 세션 화면에서 언제든 바꿀 수 있습니다.">
+        <div className={box}>
+          <Row title="에이전트">
+            <Select align="right" value={d.agent ?? LAST} onChange={(v) => save({ agent: v === LAST ? undefined : (v as AgentKind) })}
+              options={[{ id: LAST, label: '마지막 사용' }, { id: 'claude', label: 'Claude Code' }, { id: 'codex', label: 'Codex' }]} />
+          </Row>
+          <Row title="작업 폴더" sub={d.cwd ? <span className="font-mono">{shortPath(d.cwd, home)}</span> : '마지막 사용'}>
+            {d.cwd && <Button size="sm" variant="ghost" onClick={() => save({ cwd: undefined })}><X size={13} />지우기</Button>}
+            <Button size="sm" variant="outline" onClick={() => setPicker(true)}><Folder size={13} />고르기</Button>
+          </Row>
+        </div>
+      </Section>
+      {(['claude', 'codex'] as const).map((agent) => {
+        const info = agents.find((a) => a.agent === agent);
+        const ad = d[agent] ?? {};
+        const efforts = effortOptions(info, agent, ad.model || undefined, ad.effort || undefined);
+        return (
+          <Section key={agent} title={agentLabel(agent)}>
+            {!info ? <div className="text-[13px] text-faint">불러오는 중…</div> : (
+              <div className={box}>
+                <Row title="모델">
+                  <Select align="right" value={ad.model ?? LAST} onChange={(v) => setAgentDef(agent, 'model', v)}
+                    options={[{ id: LAST, label: '마지막 사용' }, ...info.models.map((m) => ({ id: m.id, label: m.label, description: m.description }))]} />
+                </Row>
+                {efforts.length > 0 && (
+                  <Row title="노력">
+                    <Select align="right" value={ad.effort ?? LAST} onChange={(v) => setAgentDef(agent, 'effort', v)}
+                      options={[{ id: LAST, label: '마지막 사용' }, ...efforts]} />
+                  </Row>
+                )}
+                <Row title="권한 모드">
+                  <Select align="right" value={ad.mode ?? LAST} onChange={(v) => setAgentDef(agent, 'mode', v)}
+                    options={[{ id: LAST, label: `에이전트 기본 (${info.modes.find((m) => m.id === info.defaultMode)?.label ?? info.defaultMode})` }, ...info.modes]} />
+                </Row>
+              </div>
+            )}
+          </Section>
+        );
+      })}
+      <FolderPicker open={picker} initial={d.cwd || defaultCwd} onPick={(p) => save({ cwd: p })} onClose={() => setPicker(false)} />
+    </>
+  );
+}
+
+// ---------- 알림 ----------
+
+function NotifyTab() {
+  const prefs = useStore((s) => s.prefs);
   const [push, setPush] = useState<'unsupported' | 'denied' | 'on' | 'off' | null>(null);
   const [busy, setBusy] = useState(false);
   const standalone = matchMedia('(display-mode: standalone)').matches || (navigator as any).standalone;
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
   const desktop = !!(window as any).agentdeck?.desktop;
+  const n = prefs.notify;
+  const save = (patch: Partial<Prefs['notify']>) =>
+    savePrefs({ notify: { ...n, ...patch, quiet: { ...n.quiet, ...(patch.quiet ?? {}), tz: new Date().getTimezoneOffset() } } }).catch((e) => toast(e.message, 'error'));
 
-  useEffect(() => { if (open) pushState().then(setPush); }, [open]);
+  useEffect(() => { pushState().then(setPush); }, []);
 
   async function togglePush() {
     setBusy(true);
@@ -132,25 +299,23 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
   }
 
   return (
-    <Modal open={open} onClose={onClose} title="설정">
-      <div className="space-y-6 p-5">
-        <section>
-          <h3 className="mb-2 text-[13px] font-semibold text-muted">알림</h3>
-          {desktop ? (
-            <div className="flex items-center gap-3 rounded-ctl border border-line p-3.5">
-              <Bell size={18} className="text-ok" />
-              <div className="min-w-0 flex-1 text-[13.5px]">
-                <div className="font-medium">승인 요청 · 작업 완료 알림</div>
-                <div className="text-[12.5px] text-faint">앱이 켜져 있는 동안 macOS 알림으로 알려 드려요</div>
-              </div>
-              <Button size="sm" variant="outline" onClick={() => Notification.requestPermission().then((p) => toast(p === 'granted' ? '알림이 허용되었습니다' : '시스템 설정에서 알림을 허용해 주세요'))}>확인</Button>
+    <>
+      <Section title="이 기기">
+        {desktop ? (
+          <div className="flex items-center gap-3 rounded-ctl border border-line p-3.5">
+            <Bell size={18} className="text-ok" />
+            <div className="min-w-0 flex-1 text-[13.5px]">
+              <div className="font-medium">macOS 알림</div>
+              <div className="text-[12.5px] text-faint">앱이 켜져 있는 동안 아래에서 고른 알림을 보냅니다</div>
             </div>
-          ) : (
+            <Button size="sm" variant="outline" onClick={() => Notification.requestPermission().then((p) => toast(p === 'granted' ? '알림이 허용되었습니다' : '시스템 설정에서 알림을 허용해 주세요'))}>권한 확인</Button>
+          </div>
+        ) : (
           <div className="rounded-ctl border border-line p-3.5">
             <div className="flex items-center gap-3">
               {push === 'on' ? <Bell size={18} className="text-ok" /> : <BellOff size={18} className="text-faint" />}
               <div className="min-w-0 flex-1 text-[13.5px]">
-                <div className="font-medium">승인 요청 · 작업 완료 알림</div>
+                <div className="font-medium">푸시 알림</div>
                 <div className="text-[12.5px] text-faint">
                   {push === 'unsupported' ? (window.isSecureContext ? (ios && !standalone ? 'iPhone은 공유 → 홈 화면에 추가 후 앱에서 켜 주세요' : '이 브라우저는 푸시를 지원하지 않습니다') : 'HTTPS(tailscale serve)로 접속해야 합니다')
                     : push === 'denied' ? '브라우저 설정에서 알림이 차단되어 있습니다'
@@ -166,37 +331,391 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
                 className="mt-2 flex items-center gap-1.5 text-[12.5px] text-muted hover:text-fg"><Send size={13} /> 테스트 알림 보내기</button>
             )}
           </div>
+        )}
+      </Section>
+      <Section title="무엇을 알릴까" hint="모든 기기(푸시와 Mac 앱)에 똑같이 적용됩니다. 지금 보고 있는 세션은 알리지 않습니다.">
+        <div className={box}>
+          <Row title="승인 요청" sub="에이전트가 도구 사용 허락을 기다릴 때"><Switch on={n.approval} onChange={(v) => save({ approval: v })} /></Row>
+          <Row title="작업 완료" sub="일반 세션이 할 일을 마쳤을 때"><Switch on={n.done} onChange={(v) => save({ done: v })} /></Row>
+          <Row title="오류" sub="세션이 오류로 멈췄을 때"><Switch on={n.error} onChange={(v) => save({ error: v })} /></Row>
+          <Row title="팀원 보고" sub="팀의 하위 에이전트가 일을 마쳤을 때 (메인 에이전트에게 전달되는 보고)"><Switch on={n.team} onChange={(v) => save({ team: v })} /></Row>
+          <Row title="소리" sub="Mac 앱 알림에 소리를 냅니다 (휴대폰 푸시는 기기 설정을 따릅니다)"><Switch on={n.sound} onChange={(v) => save({ sound: v })} /></Row>
+        </div>
+      </Section>
+      <Section title="방해 금지 시간">
+        <div className={box}>
+          <Row title="방해 금지" sub={n.quiet.enabled ? `${n.quiet.from} ~ ${n.quiet.to}에는 알리지 않습니다` : '꺼짐'}>
+            <Switch on={n.quiet.enabled} onChange={(v) => save({ quiet: { ...n.quiet, enabled: v } })} />
+          </Row>
+          {n.quiet.enabled && (
+            <div className="flex items-center gap-2 px-3.5 py-2.5 text-[13px]">
+              <input type="time" value={n.quiet.from} onChange={(e) => e.target.value && save({ quiet: { ...n.quiet, from: e.target.value } })} className={clsx(input, 'w-[120px]')} />
+              <span className="text-faint">부터</span>
+              <input type="time" value={n.quiet.to} onChange={(e) => e.target.value && save({ quiet: { ...n.quiet, to: e.target.value } })} className={clsx(input, 'w-[120px]')} />
+              <span className="text-faint">까지</span>
+            </div>
           )}
-        </section>
+        </div>
+      </Section>
+    </>
+  );
+}
 
-        <section>
-          <h3 className="mb-2 text-[13px] font-semibold text-muted">에이전트</h3>
-          <div className="divide-y divide-line rounded-ctl border border-line">
-            {agents.map((a) => (
-              <div key={a.agent} className="flex items-center gap-3 px-3.5 py-2.5 text-[13.5px]">
-                <AgentMark agent={a.agent} />
-                <span className="font-medium">{agentLabel(a.agent)}</span>
-                <span className={clsx('ml-auto text-[12.5px]', a.available ? 'text-ok' : 'text-err')}>
-                  {a.available ? `사용 가능${a.version ? ` · v${a.version}` : ''}` : a.error ?? '사용 불가'}
-                </span>
+// ---------- 권한 규칙 ----------
+
+type Rules = { allow: string[]; ask: string[]; deny: string[]; file: string };
+
+function PermissionsTab() {
+  const [rules, setRules] = useState<Rules | null>(null);
+  const [text, setText] = useState({ allow: '', ask: '', deny: '' });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const fill = (r: Rules) => { setRules(r); setText({ allow: r.allow.join('\n'), ask: r.ask.join('\n'), deny: r.deny.join('\n') }); };
+  useEffect(() => { api<Rules>('/api/agent-config/permissions').then(fill).catch((e) => setErr(e.message)); }, []);
+  const lines = (s: string) => s.split('\n').map((x) => x.trim()).filter(Boolean);
+  const dirty = !!rules && (['allow', 'ask', 'deny'] as const).some((k) => lines(text[k]).join('\n') !== rules[k].join('\n'));
+
+  async function save() {
+    setBusy(true);
+    try { fill(await api<Rules>('/api/agent-config/permissions', { method: 'PUT', json: { allow: lines(text.allow), ask: lines(text.ask), deny: lines(text.deny) } })); toast('권한 규칙을 저장했습니다'); }
+    catch (e: any) { toast(e.message, 'error'); }
+    setBusy(false);
+  }
+
+  const groups = [
+    ['allow', '항상 허용', '묻지 않고 바로 실행합니다', 'Bash(npm run test:*)\nRead(./src/**)'],
+    ['ask', '항상 묻기', '허용 모드에서도 승인을 받습니다', 'Bash(git push:*)'],
+    ['deny', '항상 거부', '어떤 모드에서도 실행하지 않습니다', 'Read(./.env)\nBash(rm -rf:*)'],
+  ] as const;
+
+  if (err) return <div className="text-[13px] text-err">{err}</div>;
+  if (!rules) return <div className="flex items-center gap-2 text-[13px] text-faint"><Loader2 size={14} className="animate-spin" />불러오는 중…</div>;
+  return (
+    <Section title="Claude Code 권한 규칙"
+      hint={<>한 줄에 규칙 하나. <code>도구(패턴)</code> 꼴로 적습니다(예: <code>Bash(npm run:*)</code>, <code>Edit(./docs/**)</code>, <code>WebFetch(domain:github.com)</code>). 거부 → 묻기 → 허용 순으로 먼저 맞는 규칙이 이깁니다. 저장 위치: <code>{rules.file}</code> — 새 세션부터 적용됩니다. Codex는 세션의 권한 모드(샌드박스)로 정합니다.</>}
+      right={<Button size="sm" variant="ink" disabled={!dirty || busy} onClick={save}>{busy && <Loader2 size={13} className="animate-spin" />}저장</Button>}>
+      <div className="grid gap-3">
+        {groups.map(([k, title, sub, ph]) => (
+          <label key={k} className="block">
+            <div className="mb-1 flex items-baseline gap-2 text-[13px]">
+              <span className={clsx('font-medium', k === 'allow' ? 'text-ok' : k === 'deny' ? 'text-err' : 'text-warn')}>{title}</span>
+              <span className="text-[12px] text-faint">{sub}</span>
+              <span className="ml-auto text-[11.5px] text-faint">{lines(text[k]).length}개</span>
+            </div>
+            <textarea value={text[k]} onChange={(e) => setText((t) => ({ ...t, [k]: e.target.value }))} rows={4} placeholder={ph} spellCheck={false}
+              className="block w-full resize-y rounded-[10px] border border-line bg-bg px-3 py-2 font-mono text-[12.5px] leading-relaxed outline-none placeholder:text-faint/70 focus:border-line-strong" />
+          </label>
+        ))}
+      </div>
+    </Section>
+  );
+}
+
+// ---------- 지침 파일 ----------
+
+function MemoryTab() {
+  const home = useStore((s) => s.home);
+  const defaultCwd = useStore((s) => s.defaultCwd);
+  const [agent, setAgent] = useState<AgentKind>('claude');
+  const [scope, setScope] = useState<'global' | 'project'>('global');
+  const [cwd, setCwd] = useState(() => localStorage.getItem('cwd') || defaultCwd);
+  const [doc, setDoc] = useState<{ path: string; exists: boolean; content: string } | null>(null);
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [picker, setPicker] = useState(false);
+  const q = `agent=${agent}&scope=${scope}${scope === 'project' ? `&cwd=${encodeURIComponent(cwd)}` : ''}`;
+  useEffect(() => {
+    setDoc(null);
+    api<{ path: string; exists: boolean; content: string }>(`/api/agent-config/memory?${q}`)
+      .then((d) => { setDoc(d); setText(d.content); }).catch((e) => toast(e.message, 'error'));
+  }, [q]);
+  const file = agent === 'claude' ? 'CLAUDE.md' : 'AGENTS.md';
+
+  async function save() {
+    setBusy(true);
+    try { const d = await api<typeof doc>(`/api/agent-config/memory?${q}`, { method: 'PUT', json: { content: text } }); setDoc(d); toast(`${file}을(를) 저장했습니다`); }
+    catch (e: any) { toast(e.message, 'error'); }
+    setBusy(false);
+  }
+
+  return (
+    <Section title="지침 파일"
+      hint={`${agentLabel(agent)}이(가) 세션을 시작할 때 읽는 지침입니다. 전역 파일은 모든 프로젝트에, 프로젝트 파일은 그 폴더에서만 쓰입니다. 새 세션부터 적용됩니다.`}
+      right={<Button size="sm" variant="ink" disabled={!doc || busy || text === doc.content} onClick={save}>{busy && <Loader2 size={13} className="animate-spin" />}저장</Button>}>
+      <div className="flex flex-wrap items-center gap-2">
+        <AgentTabs value={agent} onChange={setAgent} />
+        <div className="mb-3 inline-flex rounded-[10px] border border-line p-0.5">
+          {([['global', '전역'], ['project', '프로젝트']] as const).map(([k, l]) => (
+            <button key={k} onClick={() => setScope(k)}
+              className={clsx('rounded-[8px] px-3 py-1.5 text-[13px] font-medium', scope === k ? 'bg-tint text-fg' : 'text-faint hover:text-fg')}>{l}</button>
+          ))}
+        </div>
+        {scope === 'project' && (
+          <button onClick={() => setPicker(true)} className="mb-3 flex min-w-0 items-center gap-1.5 rounded-[9px] border border-line px-2.5 py-1.5 text-[12.5px] hover:border-line-strong">
+            <Folder size={13} className="shrink-0 text-muted" /><span className="truncate font-mono">{shortPath(cwd, home)}</span>
+          </button>
+        )}
+      </div>
+      <div className="mb-1.5 truncate font-mono text-[11.5px] text-faint">{doc ? `${doc.path}${doc.exists ? '' : ' — 아직 없음, 저장하면 만듭니다'}` : '불러오는 중…'}</div>
+      <textarea value={text} onChange={(e) => setText(e.target.value)} disabled={!doc} spellCheck={false}
+        placeholder={`# ${file}\n\n- 답변은 한국어로\n- 테스트는 npm test로 돌린다`}
+        className="block h-[44dvh] min-h-[220px] w-full resize-y rounded-[10px] border border-line bg-bg px-3 py-2.5 font-mono text-[12.5px] leading-relaxed outline-none placeholder:text-faint/70 focus:border-line-strong" />
+      <FolderPicker open={picker} initial={cwd} onPick={setCwd} onClose={() => setPicker(false)} />
+    </Section>
+  );
+}
+
+// ---------- MCP ----------
+
+interface McpEntry { name: string; enabled: boolean; type: string; target: string }
+
+function McpTab() {
+  const [agent, setAgent] = useState<AgentKind>('claude');
+  const [list, setList] = useState<McpEntry[] | null>(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [form, setForm] = useState({ name: '', type: 'stdio' as 'stdio' | 'http', target: '', env: '' });
+
+  useEffect(() => {
+    setList(null); setErr('');
+    api<McpEntry[]>(`/api/agent-config/mcp/${agent}`).then(setList).catch((e) => setErr(e.message));
+  }, [agent]);
+
+  async function act(key: string, f: () => Promise<McpEntry[]>) {
+    setBusy(key);
+    try { setList(await f()); } catch (e: any) { toast(e.message, 'error'); }
+    setBusy(null);
+  }
+  const base = `/api/agent-config/mcp/${agent}`;
+  const add = () => act('add', async () => {
+    const r = await api<McpEntry[]>(base, {
+      json: {
+        name: form.name.trim(), type: form.type,
+        ...(form.type === 'stdio' ? { command: form.target.trim() } : { url: form.target.trim() }),
+        env: form.env.split('\n').map((x) => x.trim()).filter(Boolean),
+      },
+    });
+    setForm({ name: '', type: 'stdio', target: '', env: '' }); setAdding(false);
+    return r;
+  });
+
+  return (
+    <Section title={`${agentLabel(agent)} MCP 서버`}
+      hint={agent === 'claude' ? <>사용자 범위(<code>~/.claude.json</code>)의 서버입니다. 끄면 설정을 AgentDeck에 보관해 두었다가 켤 때 되돌립니다. 새 세션부터 적용됩니다.</>
+        : <><code>~/.codex/config.toml</code>의 <code>[mcp_servers]</code>입니다. 새 세션부터 적용됩니다.</>}
+      right={!adding && <Button size="sm" variant="outline" onClick={() => setAdding(true)}><Plus size={13} />추가</Button>}>
+      <AgentTabs value={agent} onChange={(a) => { setAgent(a); setAdding(false); }} />
+      {adding && (
+        <div className="mb-3 space-y-2 rounded-ctl border border-line p-3">
+          <div className="flex gap-2">
+            <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="이름 (예: github)" className={clsx(input, 'flex-1')} />
+            <div className="inline-flex shrink-0 rounded-[9px] border border-line p-0.5">
+              {(['stdio', 'http'] as const).map((t) => (
+                <button key={t} onClick={() => setForm({ ...form, type: t })}
+                  className={clsx('rounded-[7px] px-2.5 text-[12.5px] font-medium', form.type === t ? 'bg-tint text-fg' : 'text-faint')}>{t === 'stdio' ? '명령' : 'URL'}</button>
+              ))}
+            </div>
+          </div>
+          <input value={form.target} onChange={(e) => setForm({ ...form, target: e.target.value })} spellCheck={false}
+            placeholder={form.type === 'stdio' ? 'npx -y @modelcontextprotocol/server-filesystem ~/work' : 'https://example.com/mcp'} className={clsx(input, 'font-mono')} />
+          {form.type === 'stdio' && (
+            <textarea value={form.env} onChange={(e) => setForm({ ...form, env: e.target.value })} rows={2} spellCheck={false} placeholder={'환경 변수 (한 줄에 하나, 선택)\nAPI_KEY=...'}
+              className="block w-full resize-y rounded-[9px] border border-line bg-bg px-2.5 py-2 font-mono text-[12.5px] outline-none placeholder:text-faint/70 focus:border-line-strong" />
+          )}
+          <div className="flex justify-end gap-2">
+            <Button size="sm" variant="ghost" onClick={() => setAdding(false)}>취소</Button>
+            <Button size="sm" variant="ink" disabled={!form.name.trim() || !form.target.trim() || busy === 'add'} onClick={add}>
+              {busy === 'add' && <Loader2 size={13} className="animate-spin" />}추가
+            </Button>
+          </div>
+        </div>
+      )}
+      {err ? <div className="text-[13px] text-err">{err}</div> : !list ? (
+        <div className="flex items-center gap-2 text-[13px] text-faint"><Loader2 size={14} className="animate-spin" />불러오는 중…</div>
+      ) : list.length === 0 ? (
+        <div className="rounded-ctl border border-dashed border-line p-6 text-center text-[13px] text-faint">등록된 MCP 서버가 없습니다</div>
+      ) : (
+        <div className={box}>
+          {list.map((m) => (
+            <div key={m.name} className="flex items-center gap-3 px-3.5 py-2.5">
+              <Plug size={15} className={m.enabled ? 'text-muted' : 'text-faint/60'} />
+              <div className="min-w-0 flex-1">
+                <div className={clsx('text-[13.5px] font-medium', !m.enabled && 'text-faint')}>{m.name}
+                  <span className="ml-1.5 rounded-full bg-tint px-1.5 py-px text-[10.5px] font-medium text-muted">{m.type}</span></div>
+                <div className="truncate font-mono text-[11.5px] text-faint">{m.target}</div>
               </div>
+              {busy === m.name ? <Loader2 size={14} className="animate-spin text-faint" /> : (
+                <>
+                  <Switch on={m.enabled} onChange={(v) => act(m.name, () => api(`${base}/${encodeURIComponent(m.name)}`, { method: 'PUT', json: { enabled: v } }))} />
+                  <button title="삭제" onClick={() => confirm(`MCP 서버 ‘${m.name}’을(를) 지울까요?`) && act(m.name, () => api(`${base}/${encodeURIComponent(m.name)}`, { method: 'DELETE' }))}
+                    className="grid size-8 place-items-center rounded-[8px] text-faint hover:bg-tint hover:text-err"><Trash2 size={14} /></button>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </Section>
+  );
+}
+
+// ---------- 기기 연결 ----------
+
+function PairTab() {
+  const prefs = useStore((s) => s.prefs);
+  const [pair, setPair] = useState<{ token: string; urls: { url: string; label: string }[] } | null>(null);
+  const [url, setUrl] = useState('');
+  const [qr, setQr] = useState('');
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    api<typeof pair>('/api/pair').then((p) => { setPair(p); setUrl(p!.urls[0]?.url ?? location.origin); }).catch((e) => toast(e.message, 'error'));
+  }, []);
+  const link = pair && url ? `${url.replace(/\/+$/, '')}/login?token=${pair.token}` : '';
+  useEffect(() => {
+    if (!link || !show) { setQr(''); return; }
+    QRCode.toDataURL(link, { margin: 1, width: 440, errorCorrectionLevel: 'M' }).then(setQr).catch(() => setQr(''));
+  }, [link, show]);
+  const saved = (prefs.publicUrl ?? '') === url.replace(/\/+$/, '');
+
+  return (
+    <>
+      <Section title="휴대폰·다른 기기 연결"
+        hint="휴대폰 카메라로 QR을 찍으면 이 서버에 바로 로그인됩니다. 휴대폰이 이 주소에 닿을 수 있어야 합니다(같은 Wi‑Fi나 Tailscale). 푸시 알림은 HTTPS 주소(tailscale serve)에서만 됩니다.">
+        <label className="mb-1 block text-[12.5px] text-muted">접속 주소</label>
+        <div className="flex gap-2">
+          <input value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false} className={clsx(input, 'font-mono')} placeholder="https://pixel-lab.tailnet.ts.net" />
+          <Button size="sm" variant="outline" disabled={!url.trim() || saved} onClick={() => savePrefs({ publicUrl: url.trim().replace(/\/+$/, '') }).then(() => toast('주소를 저장했습니다'))}>
+            {saved ? '저장됨' : '저장'}
+          </Button>
+        </div>
+        {pair && pair.urls.length > 0 && (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {pair.urls.map((u) => (
+              <button key={u.url} onClick={() => setUrl(u.url)} title={u.label}
+                className={clsx('rounded-full border px-2.5 py-1 font-mono text-[11.5px]', u.url === url ? 'border-ink bg-tint' : 'border-line text-muted hover:text-fg')}>
+                {u.url.replace(/^https?:\/\//, '')} <span className="font-sans text-faint">· {u.label}</span>
+              </button>
             ))}
           </div>
-          <p className="mt-2 text-[12px] leading-relaxed text-faint">
-            두 에이전트 모두 서버에 이미 로그인된 계정(<code>~/.claude</code>, <code>~/.codex</code>)과 설정(CLAUDE.md, AGENTS.md, MCP)을 그대로 씁니다.
-          </p>
-        </section>
+        )}
+      </Section>
+      <Section title="QR 코드">
+        <div className="flex flex-col items-center gap-3 rounded-ctl border border-line p-5 sm:flex-row sm:items-start">
+          <div className="grid size-[220px] shrink-0 place-items-center rounded-[12px] bg-white p-2.5">
+            {show && qr ? <img src={qr} alt="연결 QR" className="size-full" style={{ imageRendering: 'pixelated' }} />
+              : <button onClick={() => setShow(true)} className="flex flex-col items-center gap-2 text-[13px] text-neutral-500"><Smartphone size={28} />눌러서 QR 보기</button>}
+          </div>
+          <div className="min-w-0 flex-1 text-[12.5px] leading-relaxed text-muted">
+            <p className="mb-2 rounded-[10px] bg-warn/10 px-3 py-2 text-warn">이 QR과 링크에는 서버 토큰이 들어 있어 비밀번호와 같습니다. 화면을 공유 중이라면 열지 마세요.</p>
+            <p>한 번 로그인하면 그 기기는 계속 로그인 상태로 남습니다. iPhone은 Safari로 연 뒤 공유 → 홈 화면에 추가하면 앱처럼 쓸 수 있습니다.</p>
+            {show && link && (
+              <div className="mt-3 flex gap-2">
+                <Button size="sm" variant="outline" onClick={() => navigator.clipboard.writeText(link).then(() => toast('링크를 복사했습니다'))}><Copy size={13} />링크 복사</Button>
+                <Button size="sm" variant="ghost" onClick={() => setShow(false)}>숨기기</Button>
+              </div>
+            )}
+          </div>
+        </div>
+      </Section>
+    </>
+  );
+}
 
-        <section>
-          <h3 className="mb-2 text-[13px] font-semibold text-muted">업데이트</h3>
-          <UpdateSection open={open} />
-        </section>
+// ---------- 서버 ----------
 
-        <div className="flex justify-between">
-          <Button variant="ghost" onClick={async () => { await api('/api/logout', { method: 'POST' }); location.reload(); }}>
-            <LogOut size={15} /> 이 기기 로그아웃
-          </Button>
-          <Button variant="ink" onClick={onClose}>닫기</Button>
+function ServerTab() {
+  const [log, setLog] = useState<{ lines: string[]; pid: number; startedAt: number; version: string } | null>(null);
+  const [restarting, setRestarting] = useState(false);
+  const pre = useRef<HTMLPreElement>(null);
+  const stick = useRef(true);
+  const pid = useRef<number | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const l = await api<NonNullable<typeof log>>('/api/server/log?n=400');
+        if (!alive) return;
+        if (pid.current && l.pid !== pid.current && restarting) { location.reload(); return; }
+        pid.current ??= l.pid;
+        setLog(l);
+      } catch { /* restarting */ }
+    };
+    load();
+    const t = setInterval(load, restarting ? 1000 : 3000);
+    return () => { alive = false; clearInterval(t); };
+  }, [restarting]);
+
+  useEffect(() => { if (stick.current && pre.current) pre.current.scrollTop = pre.current.scrollHeight; }, [log?.lines.length]);
+
+  async function restart() {
+    if (!confirm('AgentDeck 서버를 다시 시작할까요? 진행 중인 응답은 끊기고, 세션은 다시 켜진 뒤 이어서 쓸 수 있습니다.')) return;
+    try { await api('/api/server/restart', { method: 'POST' }); setRestarting(true); }
+    catch (e: any) { toast(e.message, 'error'); }
+  }
+
+  const up = log ? Math.max(0, Math.round((Date.now() - log.startedAt) / 60000)) : 0;
+  return (
+    <>
+      <Section title="서버" right={<Button size="sm" variant="outline" disabled={restarting} onClick={restart}>{restarting ? <Loader2 size={13} className="animate-spin" /> : <Power size={13} />}{restarting ? '다시 켜는 중…' : '다시 시작'}</Button>}>
+        <div className="flex flex-wrap gap-x-5 gap-y-1 text-[12.5px] text-muted">
+          <span>버전 <span className="font-mono text-fg">{log?.version ?? '…'}</span></span>
+          <span>PID <span className="font-mono text-fg">{log?.pid ?? '…'}</span></span>
+          <span>켜진 지 <span className="text-fg">{up < 60 ? `${up}분` : up < 1440 ? `${Math.floor(up / 60)}시간 ${up % 60}분` : `${Math.floor(up / 1440)}일`}</span></span>
+        </div>
+      </Section>
+      <Section title="최근 로그" hint="서버가 켜진 뒤 출력한 마지막 400줄입니다. 3초마다 새로 읽습니다.">
+        <pre ref={pre} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24; }}
+          className="h-[48dvh] min-h-[240px] overflow-auto whitespace-pre-wrap break-all rounded-[10px] bg-tint px-3 py-2 font-mono text-[11px] leading-relaxed text-muted">
+          {log ? (log.lines.join('\n') || '(아직 출력이 없습니다)') : '불러오는 중…'}
+        </pre>
+      </Section>
+    </>
+  );
+}
+
+// ---------- the modal ----------
+
+const TABS = [
+  ['account', '계정', User],
+  ['defaults', '새 세션', SquarePlus],
+  ['notify', '알림', Bell],
+  ['permissions', '권한 규칙', ShieldCheck],
+  ['memory', '지침 파일', FileText],
+  ['mcp', 'MCP', Plug],
+  ['pair', '기기 연결', Smartphone],
+  ['update', '업데이트', Download],
+  ['server', '서버', Server],
+] as const;
+type Tab = (typeof TABS)[number][0];
+
+export function SettingsModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const [tab, setTab] = useState<Tab>(() => (localStorage.getItem('settingsTab') as Tab) || 'account');
+  useEffect(() => { localStorage.setItem('settingsTab', tab); }, [tab]);
+
+  return (
+    <Modal open={open} onClose={onClose} title="설정" wide>
+      <div className="flex flex-col sm:h-[min(680px,78dvh)] sm:flex-row">
+        <nav className="sticky top-[49px] z-[5] flex shrink-0 gap-0.5 overflow-x-auto border-b border-line bg-surface px-2 py-1.5 sm:static sm:w-[168px] sm:flex-col sm:overflow-visible sm:border-b-0 sm:border-r sm:py-2">
+          {TABS.map(([k, label, Icon]) => (
+            <button key={k} onClick={() => setTab(k)}
+              className={clsx('flex shrink-0 items-center gap-2 whitespace-nowrap rounded-[9px] px-2.5 py-2 text-left text-[13.5px]',
+                tab === k ? 'bg-tint font-medium text-fg' : 'text-muted hover:bg-tint/60 hover:text-fg')}>
+              <Icon size={15} className="shrink-0" />{label}
+            </button>
+          ))}
+        </nav>
+        <div className="min-w-0 flex-1 overflow-y-auto p-5">
+          {tab === 'account' && <AccountTab />}
+          {tab === 'defaults' && <DefaultsTab />}
+          {tab === 'notify' && <NotifyTab />}
+          {tab === 'permissions' && <PermissionsTab />}
+          {tab === 'memory' && <MemoryTab />}
+          {tab === 'mcp' && <McpTab />}
+          {tab === 'pair' && <PairTab />}
+          {tab === 'update' && <Section title="업데이트"><UpdateSection open={open} /></Section>}
+          {tab === 'server' && <ServerTab />}
         </div>
       </div>
     </Modal>

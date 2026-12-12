@@ -16,14 +16,14 @@ export interface BinChoice {
   version?: string;
 }
 
-export function run(cmd: string, args: string[], opts: { cwd?: string; timeout?: number } = {}): Promise<{ code: number; out: string }> {
+export function run(cmd: string, args: string[], opts: { cwd?: string; timeout?: number } = {}): Promise<{ code: number; out: string; stdout: string }> {
   return new Promise((resolve) => {
     const isJs = cmd.endsWith('.js') || cmd.endsWith('.mjs');
     execFile(isJs ? process.execPath : cmd, isJs ? [cmd, ...args] : args,
       { cwd: opts.cwd, timeout: opts.timeout ?? 15000, maxBuffer: 8 * 1024 * 1024, env: process.env },
       (err, stdout, stderr) => {
         const code = err ? (typeof (err as any).code === 'number' ? (err as any).code : 1) : 0;
-        resolve({ code, out: `${stdout ?? ''}${stderr ?? ''}`.trim() });
+        resolve({ code, out: `${stdout ?? ''}${stderr ?? ''}`.trim(), stdout: String(stdout ?? '') });
       });
   });
 }

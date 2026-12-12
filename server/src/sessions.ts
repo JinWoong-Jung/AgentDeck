@@ -3,14 +3,14 @@ import { existsSync, statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import type {
-  AgentKind, CreateSessionReq, EventBody, ServerMsg, SessionMeta, SlashCommand, Team, TeamMemberRef, TimelineEvent,
+  AgentKind, CreateSessionReq, NotifyKind, EventBody, ServerMsg, SessionMeta, SlashCommand, Team, TeamMemberRef, TimelineEvent,
 } from '../../shared/types.js';
 import type { AgentDriver, AgentRuntime, AgentSink, Attachment, PermissionAnswer, TeamApi, TeamMember } from './adapters/base.js';
 import type { Store } from './store.js';
 
 export interface Notifier {
   /** called for things the user should hear about while away */
-  notify(session: SessionMeta, title: string, body: string): void;
+  notify(session: SessionMeta, title: string, body: string, kind?: NotifyKind): void;
 }
 
 type Broadcast = (msg: ServerMsg, sessionId?: string) => void;
@@ -521,7 +521,7 @@ export class SessionManager {
     } else if (body.kind === 'permission_request') {
       patch.pending = (meta.pending ?? 0) + 1;
       const what = body.type === 'question' ? '질문에 답해 주세요' : body.type === 'plan' ? '계획 승인을 기다립니다' : `${body.title}${body.detail ? '\n' + body.detail.slice(0, 120) : ''}`;
-      this.notifier.notify(meta, `${meta.agent === 'claude' ? 'Claude' : 'Codex'} · ${meta.title}`, what);
+      this.notifier.notify(meta, `${meta.agent === 'claude' ? 'Claude' : 'Codex'} · ${meta.title}`, what, 'approval');
     } else if (body.kind === 'permission_resolved') {
       patch.pending = Math.max(0, (meta.pending ?? 0) - 1);
     } else if (body.kind === 'turn_end') {
@@ -529,8 +529,10 @@ export class SessionManager {
       patch.pending = 0;
       const msg = body.status === 'completed' ? '작업을 마쳤습니다' : body.status === 'interrupted' ? '중단되었습니다' : `실패: ${body.error ?? ''}`;
       const lastText = [...this.store.events(id)].reverse().find((e) => e.kind === 'assistant_message') as any;
+      const inTeam = !!this.managerOf(id);
+      const kind: NotifyKind = body.status === 'failed' ? 'error' : inTeam ? 'team' : 'done';
       this.notifier.notify(meta, `${meta.agent === 'claude' ? 'Claude' : 'Codex'} · ${meta.title}`,
-        body.status === 'completed' && lastText ? String(lastText.text).slice(0, 160) : msg);
+        body.status === 'completed' && lastText ? String(lastText.text).slice(0, 160) : msg, kind);
     }
     this.update(id, patch);
 

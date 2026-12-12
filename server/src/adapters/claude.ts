@@ -790,6 +790,9 @@ export class ClaudeDriver implements AgentDriver {
   /** called after signing in or out, so running CLIs pick up the new login */
   onAuthChange?: () => void;
 
+  /** the claude executable for `claude auth` / `claude mcp` */
+  cliPath(): string | null { return this.authExe; }
+
   private get authExe(): string | null {
     const b = this.bin ?? bundledClaudeExe();
     return b && existsSync(b) ? b : null;

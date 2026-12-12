@@ -712,6 +712,14 @@ export class CodexDriver implements AgentDriver {
     return { events: out, cursor: String(items.length) };
   }
 
+  /** the codex executable (may be codex.js) */
+  cliPath(): string | null { return this.choice.source === 'missing' ? null : this.choice.bin ?? null; }
+
+  /** write one value of ~/.codex/config.toml through the app-server */
+  async configWrite(keyPath: string, value: unknown): Promise<void> {
+    await withTimeout(this.server.call('config/value/write', { keyPath, value, mergeStrategy: 'upsert' }), 20000, '설정을 저장하지 못했습니다');
+  }
+
   // ---------- account ----------
   private loginFlow: (LoginFlow & { loginId?: string }) | null = null;
   onAuthChange?: () => void;

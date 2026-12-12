@@ -1,7 +1,7 @@
 import webpush from 'web-push';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { SessionMeta } from '../../shared/types.js';
+import type { NotifyKind, SessionMeta } from '../../shared/types.js';
 import { type Config, saveConfig } from './config.js';
 import type { Notifier } from './sessions.js';
 
@@ -45,8 +45,12 @@ export class Push implements Notifier {
 
   private save() { writeFileSync(this.file, JSON.stringify(this.subs), { mode: 0o600 }); }
 
-  notify(session: SessionMeta, title: string, body: string) {
+  /** which kinds of notifications the user wants, and when */
+  allows?: (kind: NotifyKind) => boolean;
+
+  notify(session: SessionMeta, title: string, body: string, kind?: NotifyKind) {
     if (!this.subs.length || this.isWatched(session.id)) return;
+    if (kind && this.allows && !this.allows(kind)) return;
     const payload = JSON.stringify({ title, body, sessionId: session.id, tag: session.id });
     for (const sub of [...this.subs]) {
       webpush.sendNotification(sub, payload, { TTL: 3600 }).catch((e: any) => {

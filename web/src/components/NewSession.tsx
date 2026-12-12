@@ -60,8 +60,9 @@ export function NewSession({ onCreated, onBack }: { onCreated: (s: SessionMeta) 
   const sessions = useStore((s) => s.sessions);
   const home = useStore((s) => s.home);
   const defaultCwd = useStore((s) => s.defaultCwd);
-  const [agent, setAgent] = useState<AgentKind>(() => (localStorage.getItem('agent') as AgentKind) || 'claude');
-  const [cwd, setCwd] = useState(() => localStorage.getItem('cwd') || defaultCwd);
+  const defs = useStore((s) => s.prefs.defaults);
+  const [agent, setAgent] = useState<AgentKind>(() => defs.agent || (localStorage.getItem('agent') as AgentKind) || 'claude');
+  const [cwd, setCwd] = useState(() => defs.cwd || localStorage.getItem('cwd') || defaultCwd);
   const [model, setModel] = useState('');
   const [mode, setMode] = useState('');
   const [effort, setEffort] = useState('');
@@ -72,8 +73,17 @@ export function NewSession({ onCreated, onBack }: { onCreated: (s: SessionMeta) 
   const ta = useRef<HTMLTextAreaElement>(null);
   const info = agents.find((a) => a.agent === agent);
 
-  useEffect(() => { if (!localStorage.getItem('cwd') && defaultCwd) setCwd(defaultCwd); }, [defaultCwd]);
-  useEffect(() => { localStorage.setItem('agent', agent); setModel(localStorage.getItem(`model:${agent}`) ?? ''); setEffort(localStorage.getItem(`effort:${agent}`) ?? ''); setMode(''); }, [agent]);
+  useEffect(() => { if (!defs.cwd && !localStorage.getItem('cwd') && defaultCwd) setCwd(defaultCwd); }, [defaultCwd]); // eslint-disable-line react-hooks/exhaustive-deps
+  // the defaults chosen in settings win over what was used last; they arrive a moment after boot
+  const defsKey = JSON.stringify(defs);
+  useEffect(() => { if (defs.agent) setAgent(defs.agent); if (defs.cwd) setCwd(defs.cwd); }, [defsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    localStorage.setItem('agent', agent);
+    const d = defs[agent] ?? {};
+    setModel(d.model ?? localStorage.getItem(`model:${agent}`) ?? '');
+    setEffort(d.effort ?? localStorage.getItem(`effort:${agent}`) ?? '');
+    setMode(d.mode ?? '');
+  }, [agent, defsKey]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (!agents.length) loadAgents(); }, [agents.length]);
 
   const recentDirs = useMemo(() => {
