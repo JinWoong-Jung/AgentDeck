@@ -219,7 +219,7 @@ export class FakeDriver implements AgentDriver {
   private flow: LoginFlow | null = null;
   async account(): Promise<AccountState> {
     return this.signedIn
-      ? { agent: this.kind, loggedIn: true, email: this.kind === 'claude' ? 'jinwoong@example.com' : 'jinwoong@example.com', plan: this.kind === 'claude' ? 'max' : 'pro', method: this.kind === 'claude' ? 'claude.ai' : 'ChatGPT', login: this.flow ?? undefined }
+      ? { agent: this.kind, loggedIn: true, email: 'you@example.com', plan: this.kind === 'claude' ? 'max' : 'pro', method: this.kind === 'claude' ? 'claude.ai' : 'ChatGPT', login: this.flow ?? undefined }
       : { agent: this.kind, loggedIn: false, login: this.flow ?? undefined };
   }
   async login(): Promise<LoginFlow> {
