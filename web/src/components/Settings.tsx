@@ -11,6 +11,7 @@ import { AgentMark, Button, Modal, Select, agentLabel, shortPath } from './ui';
 import { AccountRow, LoginDialog, loadAccounts, useAccounts } from './Account';
 import { FolderPicker } from './NewSession';
 import { effortOptions } from './Composer';
+import { McpTab } from './Mcp';
 
 const newer = (a?: string, b?: string) => {
   if (!a || !b) return false;
@@ -461,101 +462,6 @@ function MemoryTab() {
         placeholder={`# ${file}\n\n- 답변은 한국어로\n- 테스트는 npm test로 돌린다`}
         className="block h-[44dvh] min-h-[220px] w-full resize-y rounded-[10px] border border-line bg-bg px-3 py-2.5 font-mono text-[12.5px] leading-relaxed outline-none placeholder:text-faint/70 focus:border-line-strong" />
       <FolderPicker open={picker} initial={cwd} onPick={setCwd} onClose={() => setPicker(false)} />
-    </Section>
-  );
-}
-
-// ---------- MCP ----------
-
-interface McpEntry { name: string; enabled: boolean; type: string; target: string }
-
-function McpTab() {
-  const [agent, setAgent] = useState<AgentKind>('claude');
-  const [list, setList] = useState<McpEntry[] | null>(null);
-  const [err, setErr] = useState('');
-  const [busy, setBusy] = useState<string | null>(null);
-  const [adding, setAdding] = useState(false);
-  const [form, setForm] = useState({ name: '', type: 'stdio' as 'stdio' | 'http', target: '', env: '' });
-
-  useEffect(() => {
-    setList(null); setErr('');
-    api<McpEntry[]>(`/api/agent-config/mcp/${agent}`).then(setList).catch((e) => setErr(e.message));
-  }, [agent]);
-
-  async function act(key: string, f: () => Promise<McpEntry[]>) {
-    setBusy(key);
-    try { setList(await f()); } catch (e: any) { toast(e.message, 'error'); }
-    setBusy(null);
-  }
-  const base = `/api/agent-config/mcp/${agent}`;
-  const add = () => act('add', async () => {
-    const r = await api<McpEntry[]>(base, {
-      json: {
-        name: form.name.trim(), type: form.type,
-        ...(form.type === 'stdio' ? { command: form.target.trim() } : { url: form.target.trim() }),
-        env: form.env.split('\n').map((x) => x.trim()).filter(Boolean),
-      },
-    });
-    setForm({ name: '', type: 'stdio', target: '', env: '' }); setAdding(false);
-    return r;
-  });
-
-  return (
-    <Section title={`${agentLabel(agent)} MCP 서버`}
-      hint={agent === 'claude' ? <>사용자 범위(<code>~/.claude.json</code>)의 서버입니다. 끄면 설정을 AgentDeck에 보관해 두었다가 켤 때 되돌립니다. 새 세션부터 적용됩니다.</>
-        : <><code>~/.codex/config.toml</code>의 <code>[mcp_servers]</code>입니다. 새 세션부터 적용됩니다.</>}
-      right={!adding && <Button size="sm" variant="outline" onClick={() => setAdding(true)}><Plus size={13} />추가</Button>}>
-      <AgentTabs value={agent} onChange={(a) => { setAgent(a); setAdding(false); }} />
-      {adding && (
-        <div className="mb-3 space-y-2 rounded-ctl border border-line p-3">
-          <div className="flex gap-2">
-            <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="이름 (예: github)" className={clsx(input, 'flex-1')} />
-            <div className="inline-flex shrink-0 rounded-[9px] border border-line p-0.5">
-              {(['stdio', 'http'] as const).map((t) => (
-                <button key={t} onClick={() => setForm({ ...form, type: t })}
-                  className={clsx('rounded-[7px] px-2.5 text-[12.5px] font-medium', form.type === t ? 'bg-tint text-fg' : 'text-faint')}>{t === 'stdio' ? '명령' : 'URL'}</button>
-              ))}
-            </div>
-          </div>
-          <input value={form.target} onChange={(e) => setForm({ ...form, target: e.target.value })} spellCheck={false}
-            placeholder={form.type === 'stdio' ? 'npx -y @modelcontextprotocol/server-filesystem ~/work' : 'https://example.com/mcp'} className={clsx(input, 'font-mono')} />
-          {form.type === 'stdio' && (
-            <textarea value={form.env} onChange={(e) => setForm({ ...form, env: e.target.value })} rows={2} spellCheck={false} placeholder={'환경 변수 (한 줄에 하나, 선택)\nAPI_KEY=...'}
-              className="block w-full resize-y rounded-[9px] border border-line bg-bg px-2.5 py-2 font-mono text-[12.5px] outline-none placeholder:text-faint/70 focus:border-line-strong" />
-          )}
-          <div className="flex justify-end gap-2">
-            <Button size="sm" variant="ghost" onClick={() => setAdding(false)}>취소</Button>
-            <Button size="sm" variant="ink" disabled={!form.name.trim() || !form.target.trim() || busy === 'add'} onClick={add}>
-              {busy === 'add' && <Loader2 size={13} className="animate-spin" />}추가
-            </Button>
-          </div>
-        </div>
-      )}
-      {err ? <div className="text-[13px] text-err">{err}</div> : !list ? (
-        <div className="flex items-center gap-2 text-[13px] text-faint"><Loader2 size={14} className="animate-spin" />불러오는 중…</div>
-      ) : list.length === 0 ? (
-        <div className="rounded-ctl border border-dashed border-line p-6 text-center text-[13px] text-faint">등록된 MCP 서버가 없습니다</div>
-      ) : (
-        <div className={box}>
-          {list.map((m) => (
-            <div key={m.name} className="flex items-center gap-3 px-3.5 py-2.5">
-              <Plug size={15} className={m.enabled ? 'text-muted' : 'text-faint/60'} />
-              <div className="min-w-0 flex-1">
-                <div className={clsx('text-[13.5px] font-medium', !m.enabled && 'text-faint')}>{m.name}
-                  <span className="ml-1.5 rounded-full bg-tint px-1.5 py-px text-[10.5px] font-medium text-muted">{m.type}</span></div>
-                <div className="truncate font-mono text-[11.5px] text-faint">{m.target}</div>
-              </div>
-              {busy === m.name ? <Loader2 size={14} className="animate-spin text-faint" /> : (
-                <>
-                  <Switch on={m.enabled} onChange={(v) => act(m.name, () => api(`${base}/${encodeURIComponent(m.name)}`, { method: 'PUT', json: { enabled: v } }))} />
-                  <button title="삭제" onClick={() => confirm(`MCP 서버 ‘${m.name}’을(를) 지울까요?`) && act(m.name, () => api(`${base}/${encodeURIComponent(m.name)}`, { method: 'DELETE' }))}
-                    className="grid size-8 place-items-center rounded-[8px] text-faint hover:bg-tint hover:text-err"><Trash2 size={14} /></button>
-                </>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
     </Section>
   );
 }

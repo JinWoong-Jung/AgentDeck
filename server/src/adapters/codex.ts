@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { existsSync } from 'node:fs';
 import type { AccountState, LoginFlow, AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, Question, SessionMeta, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
-import { type BinChoice, bundledCodexBin, installManaged, isNpmGlobal, npmBin, npmLatest, pickCodex, run } from '../bins.js';
+import { type BinChoice, bundledCodexBin, installManaged, isNpmGlobal, npmBin, npmLatest, pickCodex, run, withTimeout } from '../bins.js';
 import { type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer, truncate } from './base.js';
 
 /** what Codex's own "/" commands become here (the app-server has no command runner; each is mapped) */
@@ -70,11 +70,6 @@ interface Handler {
 
 /** A single `codex app-server` child process speaking JSON-RPC over stdio. */
 let bwrapNoted = false;
-
-function withTimeout<T>(p: Promise<T>, ms: number, msg: string): Promise<T> {
-  let t: NodeJS.Timeout | undefined;
-  return Promise.race([p, new Promise<T>((_, rej) => { t = setTimeout(() => rej(new Error(msg)), ms); })]).finally(() => clearTimeout(t));
-}
 
 class CodexServer {
   private proc: ChildProcessWithoutNullStreams | null = null;

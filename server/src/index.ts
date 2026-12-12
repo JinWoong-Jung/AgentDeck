@@ -20,7 +20,7 @@ import { Updater } from './updater.js';
 import { setToolsDir } from './bins.js';
 import { PrefsStore } from './prefs.js';
 import { captureConsole, recentLog } from './logbuf.js';
-import { McpManager, getMemory, getPermissions, setMemory, setPermissions } from './agentconfig.js';
+import { McpAuthManager, McpManager, getMemory, getPermissions, setMemory, setPermissions } from './agentconfig.js';
 import { networkInterfaces } from 'node:os';
 
 captureConsole();
@@ -81,6 +81,7 @@ claudeDriver.onAuthChange = () => sessions.reloadAgent('claude');
 codexDriver.onAuthChange = () => sessions.reloadAgent('codex');
 const mcp = new McpManager(cfg.dataDir, { claude: () => claudeDriver.cliPath(), codex: () => codexDriver.cliPath() },
   (k, v) => codexDriver.configWrite(k, v));
+const mcpAuth = new McpAuthManager((name) => claudeDriver.mcpAuthStart(name), () => codexDriver.cliPath());
 
 // ---------------- auth ----------------
 const tokenHash = createHash('sha256').update(cfg.token).digest('hex');
@@ -282,6 +283,22 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     const cwd = url.searchParams.get('cwd') ? expandPath(url.searchParams.get('cwd')!, cfg.defaultCwd) : undefined;
     if (method === 'PUT') return json(res, 200, setMemory(agent, scope, (await readJson<{ content: string }>(req)).content ?? '', cwd));
     return json(res, 200, getMemory(agent, scope, cwd));
+  }
+  // MCP: live state (Claude), signing in and out
+  if (p === '/api/agent-config/mcp-status/claude') return json(res, 200, await claudeDriver.mcpStatus());
+  const ma = p.match(/^\/api\/agent-config\/mcp-auth\/(claude|codex)\/([\w.-]+)\/(login|logout)$/);
+  if (ma && method === 'POST') {
+    const agent = ma[1] as AgentKind;
+    if (ma[3] === 'login') return json(res, 200, await mcpAuth.start(agent, ma[2]));
+    await mcp.logout(agent, ma[2], (n) => claudeDriver.mcpClearAuth(n));
+    return json(res, 200, { ok: true });
+  }
+  const mf = p.match(/^\/api\/agent-config\/mcp-auth\/([\w-]+)$/);
+  if (mf) {
+    if (method === 'DELETE') { mcpAuth.cancel(mf[1]); return json(res, 200, { ok: true }); }
+    if (method === 'POST') return json(res, 200, await mcpAuth.callback(mf[1], (await readJson<{ url: string }>(req)).url ?? ''));
+    const f = mcpAuth.get(mf[1]);
+    return f ? json(res, 200, f) : json(res, 404, { error: '로그인이 만료되었습니다. 다시 시작해 주세요' });
   }
   const mm = p.match(/^\/api\/agent-config\/mcp\/(claude|codex)(?:\/([\w.-]+))?$/);
   if (mm) {

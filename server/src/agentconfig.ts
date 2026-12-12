@@ -3,7 +3,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { AgentKind } from '../../shared/types.js';
+import type { AgentKind, McpAddReq, McpAuthFlow, McpEntry } from '../../shared/types.js';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { run } from './bins.js';
 
 const home = homedir();
@@ -67,15 +69,7 @@ export function setMemory(agent: AgentKind, scope: 'global' | 'project', content
 
 // ---------- MCP servers ----------
 
-export interface McpEntry {
-  name: string;
-  enabled: boolean;
-  type: 'stdio' | 'http' | 'sse' | string;
-  /** the command line, or the URL */
-  target: string;
-}
-
-export interface McpAdd { name: string; type: 'stdio' | 'http'; command?: string; url?: string; env?: string[] }
+type McpAdd = McpAddReq;
 
 /** split a command line like a shell would for simple quoting */
 function splitArgs(line: string): string[] {
@@ -128,10 +122,11 @@ export class McpManager {
     }
     const out = await this.cli('codex', ['mcp', 'list', '--json']);
     const list = JSON.parse(out.slice(out.indexOf('['))) as any[];
-    return list.map((s) => ({
+    return list.map((s): McpEntry => ({
       name: s.name, enabled: s.enabled !== false,
       type: s.transport?.type === 'stdio' ? 'stdio' : 'http',
       target: s.transport?.url ?? [s.transport?.command, ...(s.transport?.args ?? [])].filter(Boolean).join(' '),
+      auth: s.auth_status === 'o_auth' ? 'ok' : s.auth_status === 'not_logged_in' ? 'needed' : undefined,
     }));
   }
 
@@ -140,9 +135,19 @@ export class McpManager {
     const env = (a.env ?? []).map((x) => x.trim()).filter((x) => /^\w+=/.test(x));
     if (a.type === 'http') {
       if (!/^https?:\/\//.test(a.url ?? '')) throw new Error('URL은 http(s)://로 시작해야 합니다');
-      await this.cli(agent, agent === 'claude'
-        ? ['mcp', 'add-json', '-s', 'user', a.name, JSON.stringify({ type: 'http', url: a.url })]
-        : ['mcp', 'add', a.name, '--url', a.url!]);
+      const clientId = a.clientId?.trim(), secret = a.clientSecret?.trim();
+      if (agent === 'claude') {
+        if (clientId) {
+          // the secret goes to Claude's credential store, not to ~/.claude.json
+          const r = await run(this.bin('claude'), ['mcp', 'add', '-s', 'user', '-t', 'http', '--client-id', clientId, ...(secret ? ['--client-secret'] : []), a.name, a.url!],
+            { timeout: 60_000, env: { ...process.env, ...(secret ? { MCP_CLIENT_SECRET: secret } : {}) } });
+          if (r.code !== 0) throw new Error(r.out.split('\n').filter(Boolean).slice(-3).join('\n') || 'claude mcp add 실패');
+        } else {
+          await this.cli('claude', ['mcp', 'add-json', '-s', 'user', a.name, JSON.stringify({ type: 'http', url: a.url })]);
+        }
+      } else {
+        await this.codexAddUrl(a.name, a.url!, clientId, secret);
+      }
       return;
     }
     const [command, ...args] = splitArgs(a.command ?? '');
@@ -152,6 +157,41 @@ export class McpManager {
       await this.cli('claude', ['mcp', 'add-json', '-s', 'user', a.name, JSON.stringify({ type: 'stdio', command, args, ...(env.length ? { env: envObj } : {}) })]);
     } else {
       await this.cli('codex', ['mcp', 'add', a.name, ...env.flatMap((e) => ['--env', e]), '--', command, ...args]);
+    }
+  }
+
+  /** `codex mcp add --url` signs in right after adding and waits for a browser: stop it once the server is saved */
+  private codexAddUrl(name: string, url: string, clientId?: string, secret?: string): Promise<void> {
+    const bin = this.bin('codex');
+    const isJs = /\.m?js$/.test(bin);
+    const args = ['mcp', 'add', name, '--url', url, ...(clientId ? ['--oauth-client-id', clientId] : []), ...(secret ? ['--oauth-client-secret', secret] : [])];
+    return new Promise((resolve, reject) => {
+      const p = spawn(isJs ? process.execPath : bin, isJs ? [bin, ...args] : args, { stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
+      let out = '', settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true; clearTimeout(t);
+        try { p.kill(); } catch { /* gone */ }
+        if (err) reject(err); else resolve();
+      };
+      const t = setTimeout(() => finish(/Added/i.test(out) ? undefined : new Error('codex mcp add가 응답하지 않습니다')), 30_000);
+      const on = (d: Buffer) => { out += d; if (/Added .*MCP server/i.test(out)) finish(); };
+      p.stdout.on('data', on); p.stderr.on('data', on);
+      p.on('error', (e) => finish(e));
+      p.on('exit', (code) => finish(code === 0 || /Added/i.test(out) ? undefined
+        : new Error(out.split('\n').filter((l) => l.trim() && !/^WARNING:/.test(l)).slice(-3).join('\n') || 'codex mcp add 실패')));
+    });
+  }
+
+  async logout(agent: AgentKind, name: string, claudeClear: (name: string) => Promise<void>) {
+    if (agent === 'claude') await claudeClear(name);
+    else {
+      // without a system keyring (a headless server) codex keeps the tokens in a file but still tries the keyring first
+      try { await this.cli('codex', ['mcp', 'logout', name]); }
+      catch (e: any) {
+        if (!/keyring/i.test(e?.message ?? '')) throw e;
+        await this.cli('codex', ['mcp', 'logout', name, '-c', 'mcp_oauth_credentials_store=file']);
+      }
     }
   }
 
@@ -180,5 +220,125 @@ export class McpManager {
       this.saveStash(st);
       await this.cli('claude', ['mcp', 'remove', '-s', 'user', name]);
     }
+  }
+}
+
+// ---------- signing MCP servers in (OAuth) ----------
+
+export interface ClaudeAuthHandle {
+  url: string; needsUser: boolean;
+  submit: (callbackUrl: string) => Promise<void>;
+  connected: () => Promise<boolean>;
+  close: () => void;
+}
+
+interface Flow {
+  pub: McpAuthFlow;
+  submit: (url: string) => Promise<void>;
+  stop: () => void;
+}
+
+/**
+ * The CLIs sign in with a browser and wait for it on a localhost port of this server. From the phone or the
+ * Mac that page does not load, so the user pastes the address it ended on and it is handed to the CLI.
+ * When the browser runs on this same machine the CLI gets the callback itself and the flow ends on its own.
+ */
+export class McpAuthManager {
+  private flows = new Map<string, Flow>();
+
+  constructor(
+    private claudeStart: (name: string) => Promise<ClaudeAuthHandle>,
+    private codexBin: () => string | null,
+  ) {}
+
+  get(id: string): McpAuthFlow | undefined { return this.flows.get(id)?.pub; }
+
+  cancel(id: string) {
+    const f = this.flows.get(id);
+    if (!f) return;
+    f.stop();
+    this.flows.delete(id);
+  }
+
+  async start(agent: AgentKind, name: string): Promise<McpAuthFlow> {
+    for (const [id, f] of this.flows) if (f.pub.agent === agent && f.pub.name === name) this.cancel(id);
+    const flow = agent === 'claude' ? await this.startClaude(name) : await this.startCodex(name);
+    this.flows.set(flow.pub.id, flow);
+    // nobody finishes a sign-in after ten minutes; drop it then
+    setTimeout(() => { if (this.flows.get(flow.pub.id) === flow) this.cancel(flow.pub.id); }, 10 * 60_000).unref();
+    return flow.pub;
+  }
+
+  async callback(id: string, url: string): Promise<McpAuthFlow> {
+    const f = this.flows.get(id);
+    if (!f) throw new Error('로그인이 만료되었습니다. 다시 시작해 주세요');
+    const u = url.trim();
+    if (!/^https?:\/\/\S+[?&](code|error)=/.test(u)) throw new Error('주소창의 전체 주소(…?code=… 가 들어 있는)를 붙여 넣어 주세요');
+    if (f.pub.done) return f.pub;
+    await f.submit(u);
+    return f.pub;
+  }
+
+  private async startClaude(name: string): Promise<Flow> {
+    const h = await this.claudeStart(name);
+    const pub: McpAuthFlow = { id: randomUUID(), agent: 'claude', name, url: h.url, startedAt: Date.now() };
+    let poll: NodeJS.Timeout | undefined;
+    const end = (error?: string) => {
+      if (pub.done || pub.error) return;
+      if (error) pub.error = error; else pub.done = true;
+      clearInterval(poll);
+      setTimeout(h.close, 1000);
+    };
+    if (!h.needsUser) end();
+    else {
+      // signed in by a browser on this machine: the CLI reconnects the server by itself
+      poll = setInterval(() => { h.connected().then((ok) => ok && end()).catch(() => { /* still waiting */ }); }, 3000);
+    }
+    return {
+      pub,
+      submit: async (url) => {
+        try { await h.submit(url); end(); } catch (e: any) { throw new Error(e?.message ?? String(e)); }
+      },
+      stop: () => { clearInterval(poll); h.close(); },
+    };
+  }
+
+  private startCodex(name: string): Promise<Flow> {
+    const bin = this.codexBin();
+    if (!bin) throw new Error('codex CLI가 없습니다');
+    const isJs = /\.m?js$/.test(bin);
+    const args = ['mcp', 'login', name, '--no-browser'];
+    const proc: ChildProcessWithoutNullStreams = spawn(isJs ? process.execPath : bin, isJs ? [bin, ...args] : args, { stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
+    const pub: McpAuthFlow = { id: randomUUID(), agent: 'codex', name, url: '', startedAt: Date.now() };
+    let out = '';
+    const tail = () => out.split('\n').map((l) => l.trim()).filter((l) => l && !/^WARNING:/.test(l) && !/^Callback URL/i.test(l)).slice(-3).join('\n');
+    const exited = new Promise<number>((res) => proc.on('exit', (c) => res(c ?? 1)));
+    exited.then((code) => {
+      if (code === 0) pub.done = true;
+      else if (!pub.done) pub.error = tail() || '로그인하지 못했습니다';
+    });
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => { proc.kill(); reject(new Error(tail() || '로그인 주소를 받지 못했습니다')); }, 30_000);
+      const on = (d: Buffer) => {
+        out += d;
+        const m = !pub.url && out.match(/https?:\/\/[^\s]+/);
+        if (m) {
+          pub.url = m[0];
+          clearTimeout(t);
+          resolve({
+            pub,
+            submit: async (url) => {
+              proc.stdin.write(url + '\n');
+              const code = await Promise.race([exited, new Promise<number>((r) => setTimeout(() => r(-1), 60_000))]);
+              if (code !== 0) throw new Error(code === -1 ? '인증을 마치지 못했습니다' : tail() || '인증하지 못했습니다');
+            },
+            stop: () => { try { proc.kill(); } catch { /* gone */ } },
+          });
+        }
+      };
+      proc.stdout.on('data', on); proc.stderr.on('data', on);
+      proc.on('error', (e) => { clearTimeout(t); reject(e); });
+      exited.then((code) => { if (!pub.url) { clearTimeout(t); reject(new Error(code === 0 ? '이 서버는 로그인이 필요 없습니다' : tail() || '로그인을 시작하지 못했습니다')); } });
+    });
   }
 }

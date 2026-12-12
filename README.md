@@ -204,10 +204,12 @@ conda나 pyenv 같은 환경이 필요하면 유닛 파일의 `Environment=PATH=
 | 알림 | 승인·완료·오류·팀원 보고별 켜기, 소리, 방해 금지 시간 | `~/.agentdeck/prefs.json` |
 | 권한 규칙 | Claude의 `permissions.allow/ask/deny` | `~/.claude/settings.json` |
 | 지침 파일 | 전역 또는 프로젝트의 CLAUDE.md, AGENTS.md | `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `<폴더>/…` |
-| MCP | MCP 서버 목록, 추가(명령 또는 URL), 끄기, 삭제 | `~/.claude.json`(사용자 범위), `~/.codex/config.toml` |
+| MCP | MCP 서버 목록과 연결 상태, 자주 쓰는 서비스 추가, 인증(OAuth)·인증 해제, 직접 추가(명령 또는 URL), 끄기, 삭제 | `~/.claude.json`(사용자 범위), `~/.codex/config.toml` |
 | 기기 연결 | 접속 주소와 로그인 QR. 휴대폰으로 찍으면 바로 로그인됩니다 | `~/.agentdeck/prefs.json` |
 | 업데이트 | 아래 참고 | |
 | 서버 | 최근 로그(토큰은 가려짐), 다시 시작 | |
+
+**외부 서비스 연결(MCP)**: 자주 쓰는 서비스(Notion, Canva, GitHub, Linear, Sentry, Figma, Gmail, Google Drive)는 누르면 공식 MCP 서버가 추가되고 바로 로그인으로 이어집니다. 로그인 페이지에서 허용하면 브라우저가 `localhost` 주소로 넘어가며 "연결할 수 없음"이 뜨는데, 그 주소창의 주소를 AgentDeck에 붙여 넣으면 서버의 CLI가 로그인을 마칩니다(서버와 같은 기기의 브라우저라면 자동으로 끝납니다). Gmail·Google Drive는 Google Cloud에서 만든 OAuth 클라이언트(데스크톱 앱) ID와 비밀번호가 필요합니다. claude.ai로 로그인했다면 claude.ai에 연결해 둔 커넥터도 목록에 함께 보입니다.
 
 Claude에는 사용자 MCP 서버를 끄는 설정이 없어서, 끄면 그 설정을 `~/.agentdeck/mcp-disabled-claude.json`에 보관하고 Claude에서는 지웠다가 켤 때 되돌립니다. QR과 링크에는 접속 토큰이 들어 있으니 비밀번호처럼 다루세요.
 

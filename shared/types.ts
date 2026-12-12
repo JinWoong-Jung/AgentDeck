@@ -125,6 +125,31 @@ export interface Prefs {
   publicUrl?: string;
 }
 
+/** an MCP server in the agent's own config */
+export interface McpEntry {
+  name: string;
+  enabled: boolean;
+  type: 'stdio' | 'http' | 'sse' | string;
+  /** the command line, or the URL */
+  target: string;
+  /** Codex: whether the server is signed in (OAuth) */
+  auth?: 'ok' | 'needed';
+  /** where it is managed when AgentDeck cannot change it, e.g. claude.ai connectors */
+  managed?: string;
+}
+
+/** Claude: live state of each MCP server, from a short-lived CLI */
+export interface McpLive { name: string; status: 'connected' | 'failed' | 'needs-auth' | 'pending' | 'disabled'; error?: string; source?: string; url?: string; tools?: number }
+
+export interface McpAddReq {
+  name: string; type: 'stdio' | 'http'; command?: string; url?: string; env?: string[];
+  /** a pre-registered OAuth client (e.g. Google Workspace), for servers that offer no automatic registration */
+  clientId?: string; clientSecret?: string;
+}
+
+/** signing an MCP server in: open url, then paste the address the browser ends on (unless it completes by itself) */
+export interface McpAuthFlow { id: string; agent: AgentKind; name: string; url: string; startedAt: number; done?: boolean; error?: string }
+
 export interface VersionInfo {
   /** what is running now */
   current: string;

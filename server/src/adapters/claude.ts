@@ -9,8 +9,8 @@ import {
   query, listSessions, getSessionMessages, createSdkMcpServer, tool,
   type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type PermissionResult, type PermissionUpdate,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { AccountState, AgentInfo, AgentUsage, LoginFlow, EventBody, ExistingSession, FileDiff, SessionMeta, Question, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
-import { type BinChoice, bundledClaudeExe, installManaged, npmBin, npmLatest, pickClaude, run } from '../bins.js';
+import type { AccountState, McpLive, AgentInfo, AgentUsage, LoginFlow, EventBody, ExistingSession, FileDiff, SessionMeta, Question, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
+import { type BinChoice, bundledClaudeExe, installManaged, npmBin, npmLatest, pickClaude, run, withTimeout } from '../bins.js';
 import {
   type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer, type TeamApi,
   simpleDiff, toolKindFromName, truncate,
@@ -820,6 +820,56 @@ export class ClaudeDriver implements AgentDriver {
     }
     this.accountCache = { at: Date.now(), value };
     return { ...value, login };
+  }
+
+  // ---------- MCP servers: live state and OAuth sign-in ----------
+
+  /** a CLI with no prompt: it connects the configured MCP servers but sends nothing to the model */
+  private idleQuery() {
+    const input = new InputQueue();
+    const q = query({ prompt: input, options: { cwd: homedir(), persistSession: false, pathToClaudeCodeExecutable: this.bin } as any }) as Query & Record<string, any>;
+    return { q, close: () => { input.end(); try { q.close(); } catch { /* ignore */ } } };
+  }
+
+  /** each MCP server's state, waiting a little for the ones still connecting */
+  async mcpStatus(): Promise<McpLive[]> {
+    const { q, close } = this.idleQuery();
+    try {
+      const until = Date.now() + 15_000;
+      let list: any[] = [];
+      for (;;) {
+        list = await withTimeout(q.mcpServerStatus(), 30_000, 'MCP 상태를 확인하지 못했습니다');
+        if (!list.some((x) => x.status === 'pending') || Date.now() > until) break;
+        await new Promise((r) => setTimeout(r, 800));
+      }
+      return list.map((x) => ({
+        name: x.name, status: x.status, error: x.error, source: x.source ?? x.scope,
+        url: x.config?.url, tools: Array.isArray(x.tools) ? x.tools.length : undefined,
+      }));
+    } finally { close(); }
+  }
+
+  /**
+   * Start signing an MCP server in. The CLI waits for the browser on a localhost port of this machine;
+   * from another device that page does not load, so the address it ends on can be handed in with submit().
+   */
+  async mcpAuthStart(name: string) {
+    const h = this.idleQuery();
+    try {
+      const r: any = await withTimeout(h.q.mcpAuthenticate(name), 60_000, '로그인 주소를 받지 못했습니다');
+      return {
+        url: (r?.authUrl as string | undefined) ?? '',
+        needsUser: r?.requiresUserAction !== false && !!r?.authUrl,
+        submit: async (callbackUrl: string) => { await withTimeout(h.q.mcpSubmitOAuthCallbackUrl(name, callbackUrl), 60_000, '인증을 마치지 못했습니다'); },
+        connected: async () => ((await h.q.mcpServerStatus()) as any[]).some((x) => x.name === name && x.status === 'connected'),
+        close: h.close,
+      };
+    } catch (e) { h.close(); throw e; }
+  }
+
+  async mcpClearAuth(name: string) {
+    const { q, close } = this.idleQuery();
+    try { await withTimeout(q.mcpClearAuth(name), 30_000, '인증을 지우지 못했습니다'); } finally { close(); }
   }
 
   /** email, organization and plan from a short-lived CLI; no prompt is sent */
