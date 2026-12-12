@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
 import clsx from 'clsx';
 import {
-  Plus, Maximize2, Minus, Square, Send, MoreHorizontal, ExternalLink, Pencil, Unlink, CornerDownLeft, Crown, Loader2,
+  Plus, Maximize2, Minus, Network, Square, Send, MoreHorizontal, ExternalLink, Pencil, Unlink, CornerDownLeft, Crown, Loader2,
   ArrowLeft, Users, Trash2, Target, UserPlus, Maximize,
 } from 'lucide-react';
 import type { AgentKind, SessionMeta, Team, TeamMemberRef, TimelineEvent } from '../../../shared/types';
@@ -230,15 +230,69 @@ function TeamCanvas({ team, lead, members, setModal, open, onOpen }: {
     return () => ro.disconnect();
   }, []);
 
-  const fit = () => {
-    if (!size.w) return;
-    const pts = [pos(LEAD), ...members.map((m) => pos(m.s.id))];
+  const viewFor = (pts: Pt[]) => {
     const minX = Math.min(...pts.map((p) => p.x)) - LEAD_W / 2 - 30, maxX = Math.max(...pts.map((p) => p.x)) + LEAD_W / 2 + 30;
     const minY = Math.min(...pts.map((p) => p.y)) - 140, maxY = Math.max(...pts.map((p) => p.y)) + 140;
     const top = 60; // room for the toolbar
     const k = Math.max(0.4, Math.min(1, size.w / (maxX - minX), (size.h - top) / (maxY - minY)));
-    setView({ k, x: size.w / 2 - ((minX + maxX) / 2) * k, y: top + (size.h - top) / 2 - ((minY + maxY) / 2) * k });
+    return { k, x: size.w / 2 - ((minX + maxX) / 2) * k, y: top + (size.h - top) / 2 - ((minY + maxY) / 2) * k };
   };
+  const fit = () => {
+    if (!size.w) return;
+    setView(viewFor([pos(LEAD), ...members.map((m) => pos(m.s.id))]));
+  };
+  // fit once the new layout has rendered (a fit right after setLayout would still see the old one)
+  const fitAfter = useRef(false);
+  useEffect(() => { if (fitAfter.current) { fitAfter.current = false; fit(); } }, [layout]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** lay the team out as a tree, top-down: the lead on top, each agent centred over the ones under it */
+  const anim = useRef(0);
+  const arrange = () => {
+    const GAP_X = 56, GAP_Y = 210;
+    const span = new Map<string, number>();
+    const measure = (id: string, depth: number): number => {
+      const cs = depth < 20 ? kids(id) : [];
+      const sum = cs.reduce((a, c) => a + measure(c.s.id, depth + 1), 0) + Math.max(0, cs.length - 1) * GAP_X;
+      const v = Math.max(id === LEAD ? LEAD_W : NODE_W, sum);
+      span.set(id, v);
+      return v;
+    };
+    measure(LEAD, 0);
+    const target: Record<string, Pt> = { __lead: { x: 0, y: 0 } };
+    const place = (id: string, cx: number, y: number, depth: number) => {
+      if (depth >= 20) return;
+      const cs = kids(id);
+      let x = cx - (cs.reduce((a, c) => a + span.get(c.s.id)!, 0) + Math.max(0, cs.length - 1) * GAP_X) / 2;
+      for (const c of cs) {
+        const w = span.get(c.s.id)!;
+        target[c.s.id] = { x: Math.round(x + w / 2), y: y + GAP_Y };
+        place(c.s.id, x + w / 2, y + GAP_Y, depth + 1);
+        x += w + GAP_X;
+      }
+    };
+    place(LEAD, 0, 0, 0);
+
+    // glide there, the view following, instead of jumping
+    const ids = ['__lead', ...members.map((m) => m.s.id)];
+    const from: Record<string, Pt> = Object.fromEntries(ids.map((k) => [k, k === '__lead' ? pos(LEAD) : pos(k)]));
+    const v0 = view, v1 = size.w ? viewFor(Object.values(target)) : view;
+    const t0 = performance.now(), dur = 380;
+    cancelAnimationFrame(anim.current);
+    const step = (now: number) => {
+      const t = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - t, 3);
+      const mix = (a: number, b: number) => a + (b - a) * e;
+      if (t < 1) {
+        setLayout((l) => ({ ...l, ...Object.fromEntries(ids.map((k) => [k, { x: Math.round(mix(from[k].x, target[k].x)), y: Math.round(mix(from[k].y, target[k].y)) }])) }));
+        setView({ k: mix(v0.k, v1.k), x: mix(v0.x, v1.x), y: mix(v0.y, v1.y) });
+        anim.current = requestAnimationFrame(step);
+      } else {
+        saveLayout(target);
+        setView(v1);
+      }
+    };
+    anim.current = requestAnimationFrame(step);
+  };
+  useEffect(() => () => cancelAnimationFrame(anim.current), []);
   useEffect(() => { if (size.w && !fitted.current) { fitted.current = true; fit(); } }, [size.w]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (fitted.current) fit(); }, [members.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -355,8 +409,9 @@ function TeamCanvas({ team, lead, members, setModal, open, onOpen }: {
               <IconBtn title="축소" onClick={() => zoom(1 / 1.2)}><Minus size={15} /></IconBtn>
               <span className="w-10 text-center text-[11.5px] tabular-nums text-faint">{Math.round(view.k * 100)}%</span>
               <IconBtn title="확대" onClick={() => zoom(1.2)}><Plus size={15} /></IconBtn>
+              <IconBtn title="정렬 (메인 아래로 서브를 줄 세우기)" onClick={arrange}><Network size={14} /></IconBtn>
               <IconBtn title="화면에 맞추기" onClick={fit}><Maximize2 size={14} /></IconBtn>
-              <IconBtn title="배치 초기화" onClick={() => { saveLayout({}); setTimeout(fit, 0); }}><CornerDownLeft size={14} /></IconBtn>
+              <IconBtn title="배치 초기화" onClick={() => { fitAfter.current = true; saveLayout({}); }}><CornerDownLeft size={14} /></IconBtn>
             </div>
           </div>
           {!members.length && (
