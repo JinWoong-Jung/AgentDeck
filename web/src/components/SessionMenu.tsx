@@ -3,11 +3,11 @@ import { createPortal } from 'react-dom';
 import clsx from 'clsx';
 import {
   Archive, ArchiveRestore, ChevronRight, Copy, Crown, ExternalLink, FolderOpen, History, Mail, MailOpen, Network,
-  Pencil, Pin, PinOff, Square, TerminalSquare, Trash2, UserMinus, Users,
+  Pencil, Pin, PinOff, Square, Target, TerminalSquare, Trash2, UserMinus, UserPlus, Users,
 } from 'lucide-react';
-import type { SessionMeta } from '../../../shared/types';
+import type { SessionMeta, Team } from '../../../shared/types';
 import { actions, goSession, goTeam, teamOf, toast, useStore } from '../store';
-import { Button, Modal } from './ui';
+import { AgentMark, Button, Modal } from './ui';
 
 export interface MenuAt { id: string; x: number; y: number }
 
@@ -195,17 +195,32 @@ function Popup({ x, y, entries, onClose, sub }: { x: number; y: number; entries:
 }
 
 function RenameModal({ s, onClose }: { s: SessionMeta; onClose: () => void }) {
-  const [v, setV] = useState(s.title);
+  return <TextModal title="이름 바꾸기" initial={s.title} onSave={(v) => actions.rename(s.id, v)} onClose={onClose} />;
+}
+
+/** a one-field dialog: a name (one line) or a longer text such as a team goal */
+function TextModal({ title, initial, onSave, onClose, multiline, placeholder, allowEmpty }: {
+  title: string; initial: string; onSave: (v: string) => Promise<unknown>; onClose: () => void;
+  multiline?: boolean; placeholder?: string; allowEmpty?: boolean;
+}) {
+  const [v, setV] = useState(initial);
   const save = async () => {
-    if (!v.trim()) return;
-    try { await actions.rename(s.id, v.trim()); onClose(); } catch (e: any) { toast(e.message, 'error'); }
+    if (!v.trim() && !allowEmpty) return;
+    try { await onSave(v.trim()); onClose(); } catch (e: any) { toast(e.message, 'error'); }
   };
+  const cls = 'w-full rounded-ctl border border-line bg-surface px-3 text-[14px] outline-none focus:border-line-strong';
   return (
-    <Modal open onClose={onClose} title="이름 바꾸기">
+    <Modal open onClose={onClose} title={title}>
       <div className="p-5">
-        <input autoFocus value={v} onChange={(e) => setV(e.target.value)} onFocus={(e) => e.currentTarget.select()}
-          onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) save(); }}
-          className="h-10 w-full rounded-ctl border border-line bg-surface px-3 text-[14px] outline-none focus:border-line-strong" />
+        {multiline ? (
+          <textarea autoFocus value={v} onChange={(e) => setV(e.target.value)} rows={8} placeholder={placeholder}
+            onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); }}
+            className={clsx(cls, 'resize-y py-2.5 leading-relaxed placeholder:text-faint')} />
+        ) : (
+          <input autoFocus value={v} onChange={(e) => setV(e.target.value)} onFocus={(e) => e.currentTarget.select()} placeholder={placeholder}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) save(); }}
+            className={clsx(cls, 'h-10')} />
+        )}
         <div className="mt-4 flex justify-end gap-2">
           <Button onClick={onClose}>취소</Button>
           <Button variant="ink" onClick={save}>저장</Button>
@@ -213,4 +228,66 @@ function RenameModal({ s, onClose }: { s: SessionMeta; onClose: () => void }) {
       </div>
     </Modal>
   );
+}
+
+// ---------------- the team's menu (sidebar ⋯ and right-click) ----------------
+
+type TeamDialog = { kind: 'rename' | 'goal'; team: Team } | null;
+
+export function TeamMenu({ at, onClose }: { at: MenuAt | null; onClose: () => void }) {
+  const team = useStore((s) => (at ? s.teams[at.id] : undefined));
+  const teams = useStore((s) => s.teams);
+  const sessions = useStore((s) => s.sessions);
+  const [dialog, setDialog] = useState<TeamDialog>(null);
+
+  const dialogs = dialog && (dialog.kind === 'rename'
+    ? <TextModal title="팀 이름 바꾸기" initial={dialog.team.name} onSave={(v) => actions.updateTeam(dialog.team.id, { name: v })} onClose={() => setDialog(null)} />
+    : <TextModal title="팀 목표" multiline allowEmpty initial={dialog.team.goal ?? ''} placeholder="팀 전체가 향하는 목표. 메인 에이전트에게 전달됩니다"
+      onSave={(v) => actions.updateTeam(dialog.team.id, { goal: v })} onClose={() => setDialog(null)} />);
+  if (!at || !team) return dialogs || null;
+
+  const t = team;
+  const run = (fn: () => unknown) => () => {
+    onClose();
+    Promise.resolve().then(fn).catch((e: any) => toast(e?.message ?? String(e), 'error'));
+  };
+  const lead = t.leadId ? sessions[t.leadId] : undefined;
+  const memberIds = t.members.map((m) => m.sessionId).filter((id) => sessions[id]);
+  const all = [...(lead ? [lead.id] : []), ...memberIds].map((id) => sessions[id]);
+  const busy = all.filter((s) => s.state === 'running' || s.state === 'starting' || s.state === 'waiting');
+  // sessions in no team yet, newest first
+  const free = Object.values(sessions).filter((s) => !s.archived && !teamOf(teams, s.id)).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 12);
+  const pick = (onPick: (s: SessionMeta) => Promise<unknown>, emptyHint: string): Item[] => free.length
+    ? free.map((s) => ({ label: s.title, icon: <AgentMark agent={s.agent} size={14} />, onClick: run(() => onPick(s)) }))
+    : [{ label: emptyHint, disabled: true }];
+
+  const entries: Entry[] = [
+    { label: '열기', icon: <ExternalLink size={15} />, onClick: run(() => goTeam(t.id)) },
+    '-',
+    { label: '이름 바꾸기', icon: <Pencil size={15} />, onClick: () => { onClose(); setDialog({ kind: 'rename', team: t }); } },
+    { label: t.goal ? '팀 목표 수정' : '팀 목표 적기', icon: <Target size={15} />, onClick: () => { onClose(); setDialog({ kind: 'goal', team: t }); } },
+    '-',
+    {
+      label: lead ? '메인 에이전트 바꾸기' : '메인 에이전트 지정', icon: <Crown size={15} />,
+      items: [
+        ...memberIds.map((id): Item => ({ label: `${sessions[id].title} (서브)`, icon: <AgentMark agent={sessions[id].agent} size={14} />, onClick: run(() => actions.updateTeam(t.id, { leadId: id })) })),
+        ...pick((s) => actions.updateTeam(t.id, { leadId: s.id }), '팀 밖의 세션이 없습니다'),
+      ],
+    },
+    {
+      label: '세션을 서브로 추가', icon: <UserPlus size={15} />,
+      items: pick(async (s) => { await actions.setMember(t.id, s.id, { start: false }); toast(`${s.title}을(를) 추가했습니다`); }, '팀 밖의 세션이 없습니다'),
+    },
+    ...(lead ? [{ label: '메인 에이전트에서 내리기', icon: <UserMinus size={15} />, onClick: run(() => actions.updateTeam(t.id, { leadId: null })) }] : []),
+    ...(busy.length ? ['-' as const, { label: `작업 모두 중단 (${busy.length})`, icon: <Square size={14} />, onClick: run(() => busy.forEach((s) => actions.interrupt(s.id))) }] : []),
+    '-',
+    {
+      label: '팀 해체', icon: <Trash2 size={15} />, danger: true,
+      onClick: run(async () => {
+        if (!confirm(`'${t.name}' 팀을 해체할까요? 세션과 대화는 그대로 남습니다.`)) return;
+        await actions.removeTeam(t.id);
+      }),
+    },
+  ];
+  return <>{dialogs}<Popup x={at.x} y={at.y} entries={entries} onClose={onClose} /></>;
 }

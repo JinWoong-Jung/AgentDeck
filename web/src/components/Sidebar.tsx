@@ -6,7 +6,7 @@ import { actions, teamOf, toast, useStore } from '../store';
 import { AgentMark, StatusDot, ThemeToggle, basename, relTime, stateText } from './ui';
 import { UsagePanel } from './Usage';
 import { AccountBar } from './Account';
-import { SessionMenu, type MenuAt } from './SessionMenu';
+import { SessionMenu, TeamMenu, type MenuAt } from './SessionMenu';
 
 export function Logo() {
   return (
@@ -63,7 +63,7 @@ function Row({ s, active, onOpen, onMenu, menuOpen }: {
   );
 }
 
-function TeamRow({ t, active, onOpen }: { t: Team; active: boolean; onOpen: (id: string) => void }) {
+function TeamRow({ t, active, onOpen, onMenu, menuOpen }: { t: Team; active: boolean; onOpen: (id: string) => void; onMenu: (at: MenuAt) => void; menuOpen: boolean }) {
   const sessions = useStore((s) => s.sessions);
   const ids = [t.leadId, ...t.members.map((m) => m.sessionId)].filter((x): x is string => !!x && !!sessions[x]);
   const list = ids.map((i) => sessions[i]);
@@ -71,13 +71,15 @@ function TeamRow({ t, active, onOpen }: { t: Team; active: boolean; onOpen: (id:
   const waiting = list.filter((s) => s.pending > 0 || s.state === 'waiting').length;
   const lead = t.leadId ? sessions[t.leadId] : undefined;
   return (
+    <div className="group relative">
     <button onClick={() => onOpen(t.id)}
-      className={clsx('flex w-full items-center gap-2.5 rounded-ctl px-2.5 py-2 text-left transition-colors', active ? 'bg-surface shadow-soft' : 'hover:bg-tint')}>
+      onContextMenu={(e) => { e.preventDefault(); onMenu({ id: t.id, x: e.clientX, y: e.clientY }); }}
+      className={clsx('flex w-full items-center gap-2.5 rounded-ctl px-2.5 py-2 text-left transition-colors', active ? 'bg-surface shadow-soft' : menuOpen ? 'bg-tint' : 'hover:bg-tint')}>
       <span className={clsx('grid size-[22px] shrink-0 place-items-center rounded-[7px]', busy ? 'bg-ok-soft text-ok' : waiting ? 'bg-warn-soft text-warn' : 'bg-tint text-muted')}>
         <Users size={13} />
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-[13.5px] font-medium">{t.name}</span>
+        <span className="block truncate pr-6 text-[13.5px] font-medium">{t.name}</span>
         <span className="flex items-center gap-1.5 text-[11.5px] text-faint">
           <span className="truncate">{lead ? lead.title : '메인 에이전트 없음'}</span>
           <span>·</span><span className="shrink-0">{list.length}명</span>
@@ -86,6 +88,13 @@ function TeamRow({ t, active, onOpen }: { t: Team; active: boolean; onOpen: (id:
         </span>
       </span>
     </button>
+    <button title="메뉴" aria-label="팀 메뉴"
+      onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); onMenu({ id: t.id, x: r.left, y: r.bottom + 4 }); }}
+      className={clsx('absolute right-1.5 top-1.5 grid size-6 place-items-center rounded-[7px] text-muted hover:bg-line hover:text-fg',
+        menuOpen ? 'opacity-100' : 'opacity-0 focus:opacity-100 group-hover:opacity-100 [@media(pointer:coarse)]:opacity-60')}>
+      <MoreHorizontal size={15} />
+    </button>
+    </div>
   );
 }
 
@@ -105,6 +114,7 @@ export function Sidebar({ currentId, currentTeam, onOpen, onOpenTeam, onNew, onS
   const [q, setQ] = useState('');
   const [showArchived, setShowArchived] = useState(false);
   const [menu, setMenu] = useState<MenuAt | null>(null);
+  const [teamMenu, setTeamMenu] = useState<MenuAt | null>(null);
 
   const { pinned, needs, active, recent, archived } = useMemo(() => {
     const all = Object.values(sessions)
@@ -145,10 +155,16 @@ export function Sidebar({ currentId, currentTeam, onOpen, onOpenTeam, onNew, onS
             <button onClick={onSettings} className="grid size-8 place-items-center rounded-[9px] text-muted hover:bg-tint hover:text-fg" title="설정"><Settings size={17} /></button>
           </div>
         </div>
-        <button onClick={onNew}
-          className="flex h-10 w-full items-center justify-center gap-2 rounded-ctl bg-ink text-[14px] font-medium text-ink-fg transition-colors hover:bg-ink-hover">
-          <Plus size={17} /> 새 세션
-        </button>
+        <div className="grid grid-cols-2 gap-2">
+          <button onClick={onNew}
+            className="flex h-10 items-center justify-center gap-1.5 rounded-ctl bg-ink text-[14px] font-medium text-ink-fg transition-colors hover:bg-ink-hover">
+            <Plus size={17} /> 새 세션
+          </button>
+          <button onClick={newTeam}
+            className="flex h-10 items-center justify-center gap-1.5 rounded-ctl border border-line-strong bg-surface text-[14px] font-medium transition-colors hover:bg-tint">
+            <Users size={16} /> 새 팀
+          </button>
+        </div>
         <div className="mt-2.5 flex items-center gap-1.5">
           <div className="flex flex-1 items-center gap-1.5 rounded-[9px] border border-line bg-surface px-2.5">
             <Search size={14} className="shrink-0 text-faint" />
@@ -172,7 +188,7 @@ export function Sidebar({ currentId, currentTeam, onOpen, onOpenTeam, onNew, onS
             <button onClick={newTeam} title="새 팀 만들기" className="ml-auto grid size-5 place-items-center rounded-[6px] hover:bg-tint hover:text-fg"><Plus size={13} /></button>
           </div>
           {teamList.length ? (
-            <div className="space-y-0.5">{teamList.map((t) => <TeamRow key={t.id} t={t} active={t.id === currentTeam} onOpen={onOpenTeam} />)}</div>
+            <div className="space-y-0.5">{teamList.map((t) => <TeamRow key={t.id} t={t} active={t.id === currentTeam} onOpen={onOpenTeam} onMenu={setTeamMenu} menuOpen={teamMenu?.id === t.id} />)}</div>
           ) : (
             <button onClick={newTeam} className="flex w-full items-center gap-2 rounded-ctl border border-dashed border-line-strong px-2.5 py-2 text-left text-[12.5px] text-faint hover:bg-tint hover:text-fg">
               <Users size={14} /> 팀을 만들어 열린 세션들을 메인·서브로 묶기
@@ -198,6 +214,7 @@ export function Sidebar({ currentId, currentTeam, onOpen, onOpenTeam, onNew, onS
       <UsagePanel />
       <AccountBar onSettings={onSettings} />
       <SessionMenu at={menu} onClose={() => setMenu(null)} />
+      <TeamMenu at={teamMenu} onClose={() => setTeamMenu(null)} />
     </div>
   );
 }

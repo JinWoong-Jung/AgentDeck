@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
 import clsx from 'clsx';
 import {
-  Plus, Maximize2, Minus, Network, Square, Send, MoreHorizontal, ExternalLink, Pencil, Unlink, CornerDownLeft, Crown, Loader2,
+  Plus, X, Maximize2, Minus, Network, Square, Send, MoreHorizontal, ExternalLink, Pencil, Unlink, CornerDownLeft, Crown, Loader2,
   ArrowLeft, Users, Trash2, Target, UserPlus, Maximize,
 } from 'lucide-react';
 import type { AgentKind, SessionMeta, Team, TeamMemberRef, TimelineEvent } from '../../../shared/types';
@@ -80,6 +80,13 @@ export function TeamPage({ id, onBack }: { id: string; onBack: () => void }) {
   const closeMenu = useCallback(() => setMenu(false), []);
   // the conversation open in the right pane
   const [open, setOpen] = useState<string | null>(null);
+  // the agent the bottom composer talks to: shown only after "지시" on a card
+  const [talk, setTalk] = useState<string | null>(null);
+  const talkBox = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (talk && !sessions[talk]) setTalk(null); }, [talk, sessions]);
+  // the right pane has its own composer: no need for a second one for the same agent
+  useEffect(() => { if (open && open === talk) setTalk(null); }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (talk) requestAnimationFrame(() => talkBox.current?.querySelector('textarea')?.focus()); }, [talk]);
   const [paneW, setPaneW] = useState(() => Number(localStorage.getItem('teamPane')) || Math.round(Math.min(680, window.innerWidth * 0.42)));
   const row = useRef<HTMLDivElement>(null);
   useEffect(() => { if (open && !sessions[open]) setOpen(null); }, [open, sessions]);
@@ -101,7 +108,9 @@ export function TeamPage({ id, onBack }: { id: string; onBack: () => void }) {
   if (!team) return <div className="grid h-full place-items-center text-faint">팀을 찾을 수 없습니다</div>;
   const lead = team.leadId ? sessions[team.leadId] : undefined;
   const members: Member[] = team.members.map((ref) => ({ s: sessions[ref.sessionId], ref })).filter((m) => m.s && !m.s.archived);
-  const leadInfo = agents.find((a) => a.agent === lead?.agent);
+  const target = talk ? sessions[talk] : undefined;
+  const targetInfo = agents.find((a) => a.agent === target?.agent);
+  const instruct = (sid: string) => { if (open === sid) return; setTalk((t) => (t === sid ? null : sid)); };
 
   return (
     <div className="flex h-full min-w-0 flex-col">
@@ -143,17 +152,24 @@ export function TeamPage({ id, onBack }: { id: string; onBack: () => void }) {
       <div ref={row} className="flex min-h-0 flex-1">
         <div className={clsx('flex min-w-0 flex-1 flex-col', open && 'max-lg:hidden')}>
       <div className="min-h-0 flex-1">
-        <TeamCanvas team={team} lead={lead} members={members} setModal={setModal} open={open} onOpen={(sid) => setOpen((o) => (o === sid ? null : sid))} />
+        <TeamCanvas team={team} lead={lead} members={members} setModal={setModal} open={open} onOpen={(sid) => setOpen((o) => (o === sid ? null : sid))} talk={talk} onInstruct={instruct} />
       </div>
 
-      {lead && open !== lead.id && (
-        <div className="pb-safe border-t border-line bg-bg">
-          <div className="mx-auto max-w-[860px] truncate px-5 pt-2.5 text-[12px] text-faint">
-            <span className="mr-1 inline-block align-[-1px]"><AgentMark agent={lead.agent} size={12} /></span>
-            메인 <b className="font-semibold text-muted">{lead.title}</b>에게 지시
-            <span className="max-sm:hidden"> · {lead.agent === 'claude' ? '메인 에이전트가 서브에이전트에게 일을 나눠 맡깁니다' : 'Codex는 자동 위임을 못 하니, 각 카드의 "지시"로 직접 맡기세요'}</span>
+      {target && (
+        <div ref={talkBox} className="pb-safe rise border-t border-line bg-bg"
+          onKeyDown={(e) => { if (e.key === 'Escape' && !(e.target as HTMLTextAreaElement).value) setTalk(null); }}>
+          <div className="mx-auto flex max-w-[860px] items-center gap-2 px-5 pt-2">
+            <div className="min-w-0 flex-1 truncate text-[12px] text-faint">
+              <span className="mr-1 inline-block align-[-1px]"><AgentMark agent={target.agent} size={12} /></span>
+              {target.id === lead?.id ? '메인 ' : ''}<b className="font-semibold text-muted">{target.title}</b>에게 지시
+              {target.id === lead?.id && (
+                <span className="max-sm:hidden"> · {lead.agent === 'claude' ? '메인 에이전트가 서브에이전트에게 일을 나눠 맡깁니다' : 'Codex는 자동 위임을 못 하니, 각 카드의 "지시"로 직접 맡기세요'}</span>
+              )}
+            </div>
+            <button onClick={() => setTalk(null)} title="닫기 (빈 입력창에서 Esc)" aria-label="입력창 닫기"
+              className="grid size-7 shrink-0 place-items-center rounded-[8px] text-faint hover:bg-tint hover:text-fg"><X size={16} /></button>
           </div>
-          <Composer session={lead} info={leadInfo} />
+          <Composer session={target} info={targetInfo} />
         </div>
       )}
         </div>
@@ -170,8 +186,9 @@ export function TeamPage({ id, onBack }: { id: string; onBack: () => void }) {
   );
 }
 
-function TeamCanvas({ team, lead, members, setModal, open, onOpen }: {
+function TeamCanvas({ team, lead, members, setModal, open, onOpen, talk, onInstruct }: {
   team: Team; lead?: SessionMeta; members: Member[]; setModal: (m: ModalState) => void; open: string | null; onOpen: (id: string) => void;
+  talk: string | null; onInstruct: (id: string) => void;
 }) {
   const data = useStore((s) => s.data);
   const LEAD = lead?.id ?? '__lead';
@@ -368,14 +385,14 @@ function TeamCanvas({ team, lead, members, setModal, open, onOpen }: {
 
   const leadNode = (drag?: (e: RPointerEvent) => void) => lead
     ? <Node s={lead} team={team} lead task={team.goal} data={data[lead.id]} onDragStart={drag} onEdit={() => setModal({ mode: 'goal' })}
-      selected={open === lead.id} onOpen={() => openNode(lead.id)} onAddSub={() => setModal({ mode: 'add' })} subs={kids(lead.id).length} />
+      selected={open === lead.id} onOpen={() => openNode(lead.id)} talking={talk === lead.id} onInstruct={() => onInstruct(lead.id)} onAddSub={() => setModal({ mode: 'add' })} subs={kids(lead.id).length} />
     : <LeadSlot onPick={() => setModal({ mode: 'lead' })} onDragStart={drag} />;
 
   const memberNode = (m: Member, drag?: (e: RPointerEvent) => void) => {
     const up = mgr(m.s.id);
     return (
       <Node s={m.s} team={team} role={m.ref.role} task={m.ref.task} data={data[m.s.id]} onDragStart={drag}
-        onEdit={() => setModal({ mode: 'edit', m })} selected={open === m.s.id} onOpen={() => openNode(m.s.id)}
+        onEdit={() => setModal({ mode: 'edit', m })} selected={open === m.s.id} onOpen={() => openNode(m.s.id)} talking={talk === m.s.id} onInstruct={() => onInstruct(m.s.id)}
         onAddSub={() => setModal({ mode: 'add', parentId: m.s.id })} subs={kids(m.s.id).length}
         manager={byId.get(up)} />
     );
@@ -495,18 +512,18 @@ function IconBtn({ children, ...p }: React.ButtonHTMLAttributes<HTMLButtonElemen
   return <button {...p} className="grid size-7 place-items-center rounded-[7px] text-muted hover:bg-tint hover:text-fg">{children}</button>;
 }
 
-function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, onOpen, onAddSub, subs = 0, manager }: {
+function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, onOpen, onAddSub, subs = 0, manager, talking, onInstruct }: {
   s: SessionMeta; team: Team; lead?: boolean; role?: string; task?: string;
   data?: { events: TimelineEvent[]; live: Record<string, LiveEvent>; loaded: boolean };
   onDragStart?: (e: RPointerEvent) => void; onEdit: () => void;
   selected?: boolean; onOpen: () => void; onAddSub: () => void;
+  /** the bottom composer is talking to this one */
+  talking?: boolean; onInstruct: () => void;
   /** how many members work directly under this one */
   subs?: number;
   /** the agent this one works under */
   manager?: SessionMeta;
 }) {
-  const [composing, setComposing] = useState(false);
-  const [text, setText] = useState('');
   const [menu, setMenu] = useState(false);
   const menuBtn = useRef<HTMLButtonElement>(null);
   const closeMenu = useCallback(() => setMenu(false), []);
@@ -514,19 +531,14 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, 
   const warn = s.pending > 0 || s.state === 'waiting';
   const fail = (e: any) => toast(e?.message ?? String(e), 'error');
 
-  const send = () => {
-    if (!text.trim()) return;
-    actions.send(s.id, text.trim());
-    setText(''); setComposing(false);
-  };
 
   return (
     <div onPointerDown={(e) => e.stopPropagation()}
-      onClick={(e) => { if (!composing && !(e.target as HTMLElement).closest('button,textarea,input,a,[data-menu]')) onOpen(); }}
+      onClick={(e) => { if (!(e.target as HTMLElement).closest('button,textarea,input,a,[data-menu]')) onOpen(); }}
       title={[role && `역할: ${role}`, manager && manager.id !== team.leadId && `${manager.title} 아래`, task, !selected && '눌러서 오른쪽에 대화 열기'].filter(Boolean).join('\n')}
       className={clsx('rise cursor-pointer rounded-card border bg-surface shadow-card transition-shadow',
         warn ? 'border-warn/60' : busy ? (s.agent === 'claude' ? 'border-claude/50' : 'border-codex/50') : 'border-line',
-        busy && 'node-glow', selected && 'ring-2 ring-ink/70')}
+        busy && 'node-glow', selected ? 'ring-2 ring-ink/70' : talking && 'ring-2 ring-ink/35')}
       style={busy ? { ['--glow' as any]: `var(--${s.agent})` } : undefined}>
       <div onPointerDown={onDragStart} className={clsx('flex items-center gap-2 px-3 pt-2.5', onDragStart && 'cursor-grab active:cursor-grabbing')}>
         <span className={clsx('grid size-7 shrink-0 place-items-center rounded-[9px]', s.agent === 'claude' ? 'bg-claude-soft' : 'bg-codex-soft')}>
@@ -566,29 +578,14 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, 
         </div>
       </div>
 
-      {composing ? (
-        <div className="m-2.5 mt-2 rounded-[10px] border border-line-strong bg-bg p-1.5">
-          <textarea autoFocus value={text} onChange={(e) => setText(e.target.value)} rows={2}
-            placeholder={`${s.title}에게 보낼 지시`}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); }
-              if (e.key === 'Escape') setComposing(false);
-            }}
-            className="block w-full resize-none bg-transparent px-1.5 py-1 text-[13px] outline-none placeholder:text-faint" />
-          <div className="flex justify-end gap-1">
-            <Button size="sm" variant="ghost" onClick={() => setComposing(false)}>취소</Button>
-            <Button size="sm" variant="ink" disabled={!text.trim()} onClick={send}><Send size={13} />보내기</Button>
-          </div>
-        </div>
-      ) : (
         <div className="flex items-center gap-0.5 px-2 pb-2 pt-1.5">
-          <Button size="sm" variant="ghost" onClick={() => setComposing(true)}><Send size={13} />지시</Button>
+          <Button size="sm" variant="ghost" onClick={onInstruct} disabled={selected} className={clsx(talking && 'bg-tint text-fg')}
+            title={selected ? '오른쪽 대화에서 바로 지시할 수 있습니다' : talking ? '아래 입력창 닫기' : '아래 입력창에서 지시하기'}><Send size={13} />지시</Button>
           <Button size="sm" variant="ghost" onClick={onOpen}><ExternalLink size={13} />{selected ? '닫기' : '열기'}</Button>
           <button onClick={onAddSub} title="이 에이전트 아래에 서브에이전트 추가"
             className="grid size-7 place-items-center rounded-[7px] text-faint hover:bg-tint hover:text-fg"><UserPlus size={14} /></button>
           {(busy || warn) && <button onClick={() => actions.interrupt(s.id)} title="중단" className="ml-auto grid size-7 place-items-center rounded-[7px] text-err hover:bg-tint"><Square size={11} fill="currentColor" /></button>}
         </div>
-      )}
     </div>
   );
 }
