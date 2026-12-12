@@ -1,6 +1,7 @@
-import { useEffect, useId, useRef, useState, type ReactNode, type ButtonHTMLAttributes } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type ButtonHTMLAttributes, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import clsx from 'clsx';
-import { Check, ChevronDown, Moon, Sun } from 'lucide-react';
+import { Check, ChevronDown, Moon, Sun, X } from 'lucide-react';
 import type { AgentKind, SessionMeta } from '../../../shared/types';
 
 export const agentLabel = (a: AgentKind) => (a === 'claude' ? 'Claude Code' : 'Codex');
@@ -90,6 +91,69 @@ export function useDismiss(open: boolean, close: () => void) {
   return ref;
 }
 
+/**
+ * A menu attached to a button, drawn above everything (in a portal) so no scrolling box clips it.
+ * It opens on the preferred side, flips when that side has no room, shrinks to the space there is,
+ * and is pushed back inside the window horizontally.
+ */
+export function Floating({ anchor, open, onClose, children, align = 'left', up, className }: {
+  anchor: RefObject<HTMLElement | null>; open: boolean; onClose: () => void; children: ReactNode;
+  align?: 'left' | 'right'; up?: boolean; className?: string;
+}) {
+  const menu = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ top: number; left: number; maxHeight: number } | null>(null);
+
+  const place = useCallback(() => {
+    const a = anchor.current, m = menu.current;
+    if (!a || !m) return;
+    const r = a.getBoundingClientRect();
+    const vw = window.innerWidth, vh = window.visualViewport?.height ?? window.innerHeight;
+    const gap = 6, pad = 8;
+    const h = m.scrollHeight + 2, w = m.offsetWidth;
+    const below = vh - r.bottom - gap - pad, above = r.top - gap - pad;
+    const fitsUp = above >= h, fitsDown = below >= h;
+    const goUp = up ? (fitsUp || (!fitsDown && above >= below)) : (!fitsDown && (fitsUp || above > below));
+    const space = Math.max(120, goUp ? above : below);
+    const shown = Math.min(h, space);
+    let left = align === 'right' ? r.right - w : r.left;
+    left = Math.max(pad, Math.min(left, vw - w - pad));
+    setPos({ top: goUp ? r.top - gap - shown : r.bottom + gap, left, maxHeight: space });
+  }, [anchor, align, up]);
+
+  useLayoutEffect(() => { if (open) place(); else setPos(null); }, [open, place, children]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Node;
+      if (menu.current?.contains(t) || anchor.current?.contains(t)) return;
+      onClose();
+    };
+    // Escape closes only the menu, not the dialog it sits in
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
+    document.addEventListener('pointerdown', onDown);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [open, onClose, place, anchor]);
+
+  if (!open) return null;
+  return createPortal(
+    // data-menu + stopPropagation: React still bubbles portal events to the owner (cards that drag or open on click)
+    <div ref={menu} data-menu onPointerDown={(e) => e.stopPropagation()} style={pos ? { top: pos.top, left: pos.left, maxHeight: pos.maxHeight } : { top: 0, left: 0, visibility: 'hidden' }}
+      className={clsx('fixed z-[70] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-card border border-line bg-surface p-1 shadow-card', pos && 'rise', className)}>
+      {children}
+    </div>,
+    document.body,
+  );
+}
+
 export interface Option { id: string; label: string; description?: string }
 
 export function Select({ value, options, onChange, label, icon, align = 'left', up, className, compact }: {
@@ -97,36 +161,35 @@ export function Select({ value, options, onChange, label, icon, align = 'left', 
   align?: 'left' | 'right'; up?: boolean; className?: string; compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const ref = useDismiss(open, () => setOpen(false));
+  const btn = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => setOpen(false), []);
   const cur = options.find((o) => o.id === value);
   return (
-    <div ref={ref} className={clsx('relative', className)}>
+    <div className={clsx('relative', className)}>
       <button
+        ref={btn}
         type="button"
         onClick={() => setOpen((o) => !o)}
         className={clsx('inline-flex items-center gap-1.5 rounded-[9px] text-[13px] text-muted hover:text-fg hover:bg-tint transition-colors max-w-full',
-          compact ? 'h-8 px-2' : 'h-9 px-2.5 border border-line bg-surface')}
+          compact ? 'h-8 px-2' : 'h-9 px-2.5 border border-line bg-surface', open && 'bg-tint text-fg')}
       >
         {icon}
         {label && <span className="text-faint">{label}</span>}
         <span className="truncate font-medium text-fg">{cur?.label ?? (value || 'Default')}</span>
-        <ChevronDown size={14} className="shrink-0 opacity-60" />
+        <ChevronDown size={14} className={clsx('shrink-0 opacity-60 transition-transform', open && 'rotate-180')} />
       </button>
-      {open && (
-        <div className={clsx('absolute z-50 min-w-[230px] max-w-[320px] max-h-[360px] overflow-y-auto rounded-card border border-line bg-surface p-1 shadow-card rise',
-          up ? 'bottom-full mb-1.5' : 'top-full mt-1.5', align === 'right' ? 'right-0' : 'left-0')}>
-          {options.map((o) => (
-            <button key={o.id} type="button" onClick={() => { onChange(o.id); setOpen(false); }}
-              className="flex w-full items-start gap-2 rounded-[9px] px-2.5 py-2 text-left hover:bg-tint">
-              <span className="mt-0.5 w-4 shrink-0">{o.id === value && <Check size={15} />}</span>
-              <span className="min-w-0">
-                <span className="block text-[13.5px] font-medium">{o.label}</span>
-                {o.description && <span className="block text-[12px] leading-snug text-muted">{o.description}</span>}
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
+      <Floating anchor={btn} open={open} onClose={close} align={align} up={up} className="w-max min-w-[230px] sm:max-w-[340px]">
+        {options.map((o) => (
+          <button key={o.id} type="button" onClick={() => { onChange(o.id); setOpen(false); }}
+            className={clsx('flex w-full items-start gap-2 rounded-[9px] px-2.5 py-2 text-left hover:bg-tint', o.id === value && 'bg-tint/60')}>
+            <span className="mt-0.5 w-4 shrink-0">{o.id === value && <Check size={15} />}</span>
+            <span className="min-w-0">
+              <span className="block text-[13.5px] font-medium">{o.label}</span>
+              {o.description && <span className="block text-[12px] leading-snug text-muted">{o.description}</span>}
+            </span>
+          </button>
+        ))}
+      </Floating>
     </div>
   );
 }
@@ -144,7 +207,13 @@ export function Modal({ open, onClose, children, title, wide }: { open: boolean;
       <div onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={title}
         className={clsx('rise w-full max-h-[92dvh] overflow-y-auto rounded-t-[18px] sm:rounded-card border border-line bg-surface shadow-card pb-safe',
           wide ? 'sm:max-w-[760px]' : 'sm:max-w-[520px]')}>
-        {title && <div className="sticky top-0 z-10 bg-surface border-b border-line px-5 py-3.5 font-semibold">{title}</div>}
+        {title && (
+          <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-line bg-surface py-2.5 pl-5 pr-3 font-semibold">
+            <span className="min-w-0 flex-1 truncate">{title}</span>
+            <button type="button" onClick={onClose} aria-label="닫기" title="닫기 (Esc)"
+              className="grid size-8 shrink-0 place-items-center rounded-[9px] text-faint hover:bg-tint hover:text-fg"><X size={18} /></button>
+          </div>
+        )}
         {children}
       </div>
     </div>

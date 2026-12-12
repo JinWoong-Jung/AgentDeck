@@ -697,7 +697,7 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
   return (
     <Modal open={open} onClose={onClose} title="설정" wide>
       <div className="flex flex-col sm:h-[min(680px,78dvh)] sm:flex-row">
-        <nav className="sticky top-[49px] z-[5] flex shrink-0 gap-0.5 overflow-x-auto border-b border-line bg-surface px-2 py-1.5 sm:static sm:w-[168px] sm:flex-col sm:overflow-visible sm:border-b-0 sm:border-r sm:py-2">
+        <nav className="sticky top-[53px] z-[5] flex shrink-0 gap-0.5 overflow-x-auto border-b border-line bg-surface px-2 py-1.5 sm:static sm:w-[168px] sm:flex-col sm:overflow-visible sm:border-b-0 sm:border-r sm:py-2">
           {TABS.map(([k, label, Icon]) => (
             <button key={k} onClick={() => setTab(k)}
               className={clsx('flex shrink-0 items-center gap-2 whitespace-nowrap rounded-[9px] px-2.5 py-2 text-left text-[13.5px]',

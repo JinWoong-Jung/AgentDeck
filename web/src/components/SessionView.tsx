@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import clsx from 'clsx';
 import { FoldVertical, ArrowLeft, ArrowDown, GitCompare, MoreHorizontal, Pencil, Archive, ArchiveRestore, Trash2, TerminalSquare, GitBranch, Network, Crown, History, Maximize2, X } from 'lucide-react';
 import { useStore, actions, toast, teamOf, goTeam, goSession } from '../store';
@@ -6,7 +6,7 @@ import type { SessionMeta } from '../../../shared/types';
 import { Timeline } from './Timeline';
 import { Composer } from './Composer';
 import { SidePanel } from './SidePanel';
-import { AgentMark, agentLabel, basename, useDismiss, StatusDot, stateText, shortPath } from './ui';
+import { AgentMark, agentLabel, basename, Floating, StatusDot, stateText, shortPath } from './ui';
 
 /** embedded: shown in the right pane of a team page, with a close button instead of the full-page chrome */
 export function SessionView({ id, onBack, embedded }: { id: string; onBack: () => void; embedded?: boolean }) {
@@ -23,7 +23,8 @@ export function SessionView({ id, onBack, embedded }: { id: string; onBack: () =
   const [editing, setEditing] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const scroller = useRef<HTMLDivElement>(null);
-  const menuRef = useDismiss(menu, () => setMenu(false));
+  const menuBtn = useRef<HTMLButtonElement>(null);
+  const closeMenu = useCallback(() => setMenu(false), []);
   const turnEnds = data?.events.filter((e) => e.kind === 'turn_end').length ?? 0;
 
   useEffect(() => { if (!embedded && window.innerWidth >= 1280) localStorage.setItem('panel', panel ? '1' : '0'); }, [panel, embedded]);
@@ -91,10 +92,9 @@ export function SessionView({ id, onBack, embedded }: { id: string; onBack: () =
               className={clsx('grid size-9 place-items-center rounded-[9px] hover:bg-tint', panel ? 'bg-tint text-fg' : 'text-muted')}>
               <GitCompare size={17} />
             </button>
-            <div ref={menuRef} className="relative">
-              <button onClick={() => setMenu((m) => !m)} className="grid size-9 place-items-center rounded-[9px] text-muted hover:bg-tint"><MoreHorizontal size={18} /></button>
-              {menu && (
-                <div className="rise absolute right-0 top-full z-50 mt-1 w-[250px] rounded-card border border-line bg-surface p-1 shadow-card">
+            <div className="relative">
+              <button ref={menuBtn} onClick={() => setMenu((m) => !m)} className="grid size-9 place-items-center rounded-[9px] text-muted hover:bg-tint"><MoreHorizontal size={18} /></button>
+              <Floating anchor={menuBtn} open={menu} onClose={closeMenu} align="right" className="w-[250px]">
                   <MenuItem icon={<Pencil size={15} />} onClick={() => { setMenu(false); setEditing(true); }}>이름 바꾸기</MenuItem>
                   {resumeCmd && (
                     <MenuItem icon={<TerminalSquare size={15} />} onClick={() => { navigator.clipboard?.writeText(resumeCmd); toast('터미널에서 이어가는 명령을 복사했습니다'); setMenu(false); }}>
@@ -121,8 +121,7 @@ export function SessionView({ id, onBack, embedded }: { id: string; onBack: () =
                     {agentLabel(session.agent)} · {session.model || 'default model'}<br />
                     <span className="font-mono">{session.agentSessionId?.slice(0, 18) ?? '아직 시작 전'}</span>
                   </div>
-                </div>
-              )}
+              </Floating>
             </div>
             {embedded && (
               <>

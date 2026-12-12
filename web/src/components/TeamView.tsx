@@ -2,7 +2,7 @@
 // middle, sub-agents around it (a sub-agent can have sub-agents of its own), and hand-offs between them are
 // drawn as live edges. Nodes can be dragged; the canvas pans and zooms. Clicking a node opens its
 // conversation in a pane on the right.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
 import clsx from 'clsx';
 import {
   Plus, Maximize2, Minus, Square, Send, MoreHorizontal, ExternalLink, Pencil, Unlink, CornerDownLeft, Crown, Loader2,
@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import type { AgentKind, SessionMeta, Team, TeamMemberRef, TimelineEvent } from '../../../shared/types';
 import { useStore, actions, api, toast, watchSessions, goSession, teamOf, type LiveEvent } from '../store';
-import { AgentMark, Button, Modal, StatusDot, stateText, useDismiss, agentLabel, shortPath } from './ui';
+import { AgentMark, Button, Modal, StatusDot, stateText, Floating, agentLabel, shortPath } from './ui';
 import { Composer } from './Composer';
 import { SessionView } from './SessionView';
 
@@ -76,7 +76,8 @@ export function TeamPage({ id, onBack }: { id: string; onBack: () => void }) {
   const [modal, setModal] = useState<ModalState | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [menu, setMenu] = useState(false);
-  const menuRef = useDismiss(menu, () => setMenu(false));
+  const menuBtn = useRef<HTMLButtonElement>(null);
+  const closeMenu = useCallback(() => setMenu(false), []);
   // the conversation open in the right pane
   const [open, setOpen] = useState<string | null>(null);
   const [paneW, setPaneW] = useState(() => Number(localStorage.getItem('teamPane')) || Math.round(Math.min(680, window.innerWidth * 0.42)));
@@ -124,10 +125,9 @@ export function TeamPage({ id, onBack }: { id: string; onBack: () => void }) {
             </div>
           </div>
           <Button size="sm" variant="outline" onClick={() => setModal({ mode: 'goal' })} className="max-sm:hidden"><Target size={14} />팀 목표</Button>
-          <div ref={menuRef} className="relative">
-            <button onClick={() => setMenu((m) => !m)} className="grid size-9 place-items-center rounded-[9px] text-muted hover:bg-tint"><MoreHorizontal size={18} /></button>
-            {menu && (
-              <div className="rise absolute right-0 top-full z-50 mt-1 w-[220px] rounded-card border border-line bg-surface p-1 shadow-card">
+          <div className="relative">
+            <button ref={menuBtn} onClick={() => setMenu((m) => !m)} className="grid size-9 place-items-center rounded-[9px] text-muted hover:bg-tint"><MoreHorizontal size={18} /></button>
+            <Floating anchor={menuBtn} open={menu} onClose={closeMenu} align="right" className="w-[220px]">
                 <Item icon={<Pencil size={14} />} onClick={() => { setMenu(false); setEditingName(true); }}>이름 바꾸기</Item>
                 <Item icon={<Target size={14} />} onClick={() => { setMenu(false); setModal({ mode: 'goal' }); }}>팀 목표 수정</Item>
                 <Item icon={<Crown size={14} />} onClick={() => { setMenu(false); setModal({ mode: 'lead' }); }}>{lead ? '메인 에이전트 바꾸기' : '메인 에이전트 지정'}</Item>
@@ -135,8 +135,7 @@ export function TeamPage({ id, onBack }: { id: string; onBack: () => void }) {
                   setMenu(false);
                   if (confirm(`'${team.name}' 팀을 해체할까요? 세션과 대화는 그대로 남습니다.`)) { actions.removeTeam(id).then(onBack).catch((e) => toast(e.message, 'error')); }
                 }}>팀 해체</Item>
-              </div>
-            )}
+            </Floating>
           </div>
         </div>
       </header>
@@ -454,7 +453,8 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, 
   const [composing, setComposing] = useState(false);
   const [text, setText] = useState('');
   const [menu, setMenu] = useState(false);
-  const menuRef = useDismiss(menu, () => setMenu(false));
+  const menuBtn = useRef<HTMLButtonElement>(null);
+  const closeMenu = useCallback(() => setMenu(false), []);
   const busy = s.state === 'running' || s.state === 'starting';
   const warn = s.pending > 0 || s.state === 'waiting';
   const fail = (e: any) => toast(e?.message ?? String(e), 'error');
@@ -487,10 +487,9 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, 
             <span className={clsx('truncate', warn ? 'text-warn' : busy && 'text-ok')}>{stateText(s)}</span>
           </div>
         </div>
-        <div ref={menuRef} data-menu className="relative">
-          <button onClick={() => setMenu((m) => !m)} className="grid size-7 place-items-center rounded-[7px] text-faint hover:bg-tint hover:text-fg"><MoreHorizontal size={16} /></button>
-          {menu && (
-            <div className="rise absolute right-0 top-full z-50 mt-1 w-[230px] rounded-card border border-line bg-surface p-1 shadow-card">
+        <div data-menu className="relative">
+          <button ref={menuBtn} onClick={() => setMenu((m) => !m)} className="grid size-7 place-items-center rounded-[7px] text-faint hover:bg-tint hover:text-fg"><MoreHorizontal size={16} /></button>
+          <Floating anchor={menuBtn} open={menu} onClose={closeMenu} align="right" className="w-[230px]">
               <Item icon={<ExternalLink size={14} />} onClick={() => { setMenu(false); onOpen(); }}>오른쪽에 대화 열기</Item>
               <Item icon={<Maximize size={14} />} onClick={() => goSession(s.id)}>전체 화면으로 열기</Item>
               <Item icon={<UserPlus size={14} />} onClick={() => { setMenu(false); onAddSub(); }}>이 에이전트 아래에 서브에이전트 추가</Item>
@@ -508,8 +507,7 @@ function Node({ s, team, lead, role, task, data, onDragStart, onEdit, selected, 
                 if (!lead && subs > 0 && !confirm(`${s.title}를 팀에서 뺄까요? 아래에 있던 ${subs}명은 한 단계 위로 옮겨집니다.`)) return;
                 (lead ? actions.updateTeam(team.id, { leadId: null }) : actions.removeMember(team.id, s.id)).catch(fail);
               }}>{lead ? '메인 에이전트에서 내리기' : '팀에서 빼기'}</Item>
-            </div>
-          )}
+          </Floating>
         </div>
       </div>
 
