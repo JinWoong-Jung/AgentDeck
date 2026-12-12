@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bell, BellOff, LogOut, Monitor, Sun, Moon, Send, RefreshCw, Loader2, Download, Laptop } from 'lucide-react';
+import { Bell, BellOff, LogOut, Send, RefreshCw, Loader2, Download, Laptop } from 'lucide-react';
 import clsx from 'clsx';
 import type { UpdateStatus, VersionInfo } from '../../../shared/types';
 import { api, disablePush, enablePush, loadAgents, pushState, toast, useStore } from '../store';
@@ -30,7 +30,7 @@ function UpdateRow({ icon, name, v, outdated, busy, onUpdate, extra }: {
         {(v.source || v.note) && <div className="mt-0.5 text-[11.5px] leading-snug text-faint">{[v.source && `사용 중: ${v.source}`, v.note].filter(Boolean).join(' · ')}</div>}
       </div>
       {v.canUpdate && outdated && (
-        <Button size="sm" variant="ink" disabled={busy} onClick={onUpdate}>{busy ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}업데이트</Button>
+        <Button size="sm" variant="ink" disabled={busy} onClick={onUpdate}>{busy ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}{v.current === '설치 안 됨' ? '설치' : '업데이트'}</Button>
       )}
     </div>
   );
@@ -112,22 +112,15 @@ function UpdateSection({ open }: { open: boolean }) {
   );
 }
 
-export function applyTheme(t: string) {
-  if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
-  else delete document.documentElement.dataset.theme;
-}
-
 export function SettingsModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const agents = useStore((s) => s.agents);
   const [push, setPush] = useState<'unsupported' | 'denied' | 'on' | 'off' | null>(null);
-  const [theme, setTheme] = useState(() => localStorage.getItem('theme') ?? 'system');
   const [busy, setBusy] = useState(false);
   const standalone = matchMedia('(display-mode: standalone)').matches || (navigator as any).standalone;
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
   const desktop = !!(window as any).agentdeck?.desktop;
 
   useEffect(() => { if (open) pushState().then(setPush); }, [open]);
-  useEffect(() => { localStorage.setItem('theme', theme); applyTheme(theme); }, [theme]);
 
   async function togglePush() {
     setBusy(true);
@@ -174,18 +167,6 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
             )}
           </div>
           )}
-        </section>
-
-        <section>
-          <h3 className="mb-2 text-[13px] font-semibold text-muted">테마</h3>
-          <div className="grid grid-cols-3 gap-2">
-            {([['system', '시스템', Monitor], ['light', '라이트', Sun], ['dark', '다크', Moon]] as const).map(([k, l, I]) => (
-              <button key={k} onClick={() => setTheme(k)}
-                className={clsx('flex items-center justify-center gap-2 rounded-ctl border py-2 text-[13.5px]', theme === k ? 'border-ink bg-tint font-medium' : 'border-line text-muted hover:text-fg')}>
-                <I size={15} /> {l}
-              </button>
-            ))}
-          </div>
         </section>
 
         <section>

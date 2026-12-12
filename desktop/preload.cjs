@@ -11,6 +11,8 @@ contextBridge.exposeInMainWorld('agentdeck', {
   appVersion: () => ipcRenderer.invoke('app:version'),
   appUpdate: () => ipcRenderer.invoke('app:update'),
   releasePage: () => ipcRenderer.invoke('app:releasePage'),
+  setTheme: (t) => ipcRenderer.invoke('app:setTheme', t),
+  getTheme: () => ipcRenderer.invoke('app:getTheme'),
   ...(isLauncher ? {
     list: () => ipcRenderer.invoke('servers:list'),
     save: (s) => ipcRenderer.invoke('servers:save', s),

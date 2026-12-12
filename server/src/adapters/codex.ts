@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { existsSync } from 'node:fs';
 import type { AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, Question, SessionMeta, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
-import { type BinChoice, bundledCodexBin, isNpmGlobal, npmLatest, pickCodex, run } from '../bins.js';
+import { type BinChoice, bundledCodexBin, installManaged, isNpmGlobal, npmBin, npmLatest, pickCodex, run } from '../bins.js';
 import { type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer, truncate } from './base.js';
 
 /** what Codex's own "/" commands become here (the app-server has no command runner; each is mapped) */
@@ -737,22 +737,31 @@ export class CodexDriver implements AgentDriver {
   async version(): Promise<VersionInfo> {
     const latest = await npmLatest('@openai/codex');
     const c = this.choice;
-    const npmGlobal = c.source !== 'bundled' && !!c.bin && isNpmGlobal(c.bin);
+    const npmGlobal = c.source === 'system' && !!c.bin && isNpmGlobal(c.bin);
     return {
-      current: this.server.version || c.version || '?', latest, source: c.source === 'bundled' ? 'AgentDeck에 포함' : c.bin,
-      canUpdate: npmGlobal,
-      note: c.source === 'bundled'
-        ? '서버에 codex를 설치하면(npm i -g @openai/codex) 그 버전을 쓰고, 여기서 바로 업데이트할 수 있습니다'
-        : !npmGlobal ? 'npm 전역 설치가 아니어서 설치한 방법(brew 등)으로 업데이트해 주세요' : undefined,
+      current: c.source === 'missing' ? '설치 안 됨' : this.server.version || c.version || '?', latest,
+      source: c.source === 'bundled' ? 'AgentDeck에 포함' : c.source === 'managed' ? 'AgentDeck이 업데이트한 사본' : c.source === 'missing' ? undefined : c.bin,
+      canUpdate: c.source !== 'config' && !!npmBin(),
+      note: c.source === 'config' ? 'config.json의 codexBin을 쓰는 중'
+        : !npmBin() ? '서버에 npm(Node.js)이 없어 여기서 업데이트할 수 없습니다'
+        : npmGlobal ? 'npm i -g @openai/codex@latest로 업데이트합니다'
+        : `${c.source === 'missing' ? '설치하면' : '업데이트하면'} 최신 codex를 AgentDeck 폴더(~/.agentdeck/tools)에 받아 씁니다`,
     };
   }
 
   async update(): Promise<string> {
-    if (!(this.choice.source !== 'bundled' && this.choice.bin && isNpmGlobal(this.choice.bin))) throw new Error('npm으로 설치한 codex가 아닙니다');
-    const r = await run('npm', ['i', '-g', '@openai/codex@latest'], { timeout: 5 * 60_000 });
-    if (r.code !== 0) throw new Error(r.out || 'npm i -g @openai/codex 실패');
+    if (this.choice.source === 'config') throw new Error('config.json의 codexBin을 쓰는 중입니다');
+    let out: string;
+    if (this.choice.source === 'system' && this.choice.bin && isNpmGlobal(this.choice.bin)) {
+      const r = await run(npmBin() ?? 'npm', ['i', '-g', '@openai/codex@latest'], { timeout: 5 * 60_000 });
+      if (r.code !== 0) throw new Error(r.out || 'npm i -g @openai/codex 실패');
+      out = r.out;
+    } else {
+      out = await installManaged('codex');
+    }
     await this.refresh();
-    return r.out;
+    this.server.version = '';   // the running app-server is the old one until it restarts
+    return out;
   }
 
   /** stop the app-server; the next request starts the (new) binary */

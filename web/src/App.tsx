@@ -6,7 +6,8 @@ import { Sidebar, Logo } from './components/Sidebar';
 import { SessionView } from './components/SessionView';
 import { TeamPage } from './components/TeamView';
 import { NewSession } from './components/NewSession';
-import { SettingsModal, applyTheme } from './components/Settings';
+import { SettingsModal } from './components/Settings';
+import { initTheme } from './components/ui';
 import { Button } from './components/ui';
 import { QuickOpen } from './components/QuickOpen';
 
@@ -34,7 +35,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', k);
   }, []);
 
-  useEffect(() => { applyTheme(localStorage.getItem('theme') ?? 'system'); boot(); registerSW(); }, []);
+  useEffect(() => { initTheme(); boot(); registerSW(); }, []);
   useEffect(() => {
     const onPop = () => setR(route());
     window.addEventListener('popstate', onPop);

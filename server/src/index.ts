@@ -17,8 +17,10 @@ import type { AgentDriver, Attachment } from './adapters/base.js';
 import { Push } from './push.js';
 import { expandPath, gitStatus, listDir, readText } from './fsapi.js';
 import { Updater } from './updater.js';
+import { setToolsDir } from './bins.js';
 
 const cfg = loadConfig();
+setToolsDir(cfg.dataDir);
 const store = new Store(cfg.dataDir);
 const uploadsDir = join(cfg.dataDir, 'uploads');
 mkdirSync(uploadsDir, { recursive: true, mode: 0o700 });

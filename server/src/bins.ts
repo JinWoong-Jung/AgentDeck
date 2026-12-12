@@ -1,8 +1,8 @@
 // Which claude / codex binary to run, and their versions.
-// The user's own install (which updates itself or with npm) is preferred when it is at least as new as
-// the copy bundled with AgentDeck, so a CLI update on the server takes effect without updating AgentDeck.
+// Candidates: the user's own install, a copy AgentDeck updated itself (~/.agentdeck/tools), and the copy
+// bundled with AgentDeck. The newest wins; on a tie the user's own install, which updates itself.
 import { execFile } from 'node:child_process';
-import { accessSync, constants, existsSync, readFileSync, realpathSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -12,7 +12,7 @@ const req = createRequire(import.meta.url);
 export interface BinChoice {
   /** undefined: let the SDK use its bundled binary */
   bin?: string;
-  source: 'config' | 'system' | 'bundled';
+  source: 'config' | 'system' | 'managed' | 'bundled' | 'missing';
   version?: string;
 }
 
@@ -83,15 +83,58 @@ export function bundledCodexVersion(): string | undefined {
 
 const home = homedir();
 
+// ---------- copies AgentDeck installs itself, with npm, into <dataDir>/tools ----------
+
+let toolsDir = join(process.env.AGENTDECK_HOME || join(home, '.agentdeck'), 'tools');
+export function setToolsDir(dataDir: string) { toolsDir = join(dataDir, 'tools'); }
+
+const managedPaths = {
+  claude: () => join(toolsDir, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
+  codex: () => join(toolsDir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js'),
+};
+const managedPkg = { claude: '@anthropic-ai/claude-code', codex: '@openai/codex' } as const;
+
+function managedVersion(kind: 'claude' | 'codex'): string | undefined {
+  if (!existsSync(managedPaths[kind]())) return undefined;
+  try { return JSON.parse(readFileSync(join(toolsDir, 'node_modules', ...managedPkg[kind].split('/'), 'package.json'), 'utf8')).version; } catch { return undefined; }
+}
+
+export function npmBin(): string | null {
+  return which(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['/opt/homebrew/bin', '/usr/local/bin', join(home, '.local', 'bin'), join(home, '.volta', 'bin')]);
+}
+
+/** install the newest claude / codex into <dataDir>/tools; returns npm's output */
+export async function installManaged(kind: 'claude' | 'codex'): Promise<string> {
+  const npm = npmBin();
+  if (!npm) throw new Error('npm을 찾지 못했습니다. Node.js를 설치하면 여기서 업데이트할 수 있습니다');
+  mkdirSync(toolsDir, { recursive: true });
+  const pj = join(toolsDir, 'package.json');
+  if (!existsSync(pj)) writeFileSync(pj, JSON.stringify({ name: 'agentdeck-tools', private: true }, null, 2));
+  const r = await run(npm, ['install', `${managedPkg[kind]}@latest`, '--no-audit', '--no-fund', '--loglevel=error'], { cwd: toolsDir, timeout: 10 * 60_000 });
+  if (r.code !== 0) throw new Error(r.out || `npm install ${managedPkg[kind]} 실패`);
+  if (kind === 'claude' && !(await versionOf(managedPaths.claude()))) throw new Error('설치한 claude가 실행되지 않습니다');
+  return r.out || `${managedPkg[kind]}@${managedVersion(kind)} 설치됨`;
+}
+
+// the Mac app does not ship the per-platform agent binaries
+const noBundled = !!process.env.AGENTDECK_DESKTOP;
+
+/** newest of the candidates; the order breaks ties (earlier wins) */
+function newest(cands: (BinChoice | null)[]): BinChoice | null {
+  let best: BinChoice | null = null;
+  for (const c of cands) if (c?.version && (!best || cmpVer(c.version, best.version) > 0)) best = c;
+  return best;
+}
+
 export async function pickClaude(configured?: string): Promise<BinChoice> {
   if (configured) return { bin: configured, source: 'config', version: await versionOf(configured) };
-  const bundled = bundledClaudeVersion();
   const sys = which('claude', [join(home, '.local', 'bin'), join(home, '.claude', 'local')]);
-  if (sys) {
-    const v = await versionOf(sys);
-    if (v && (!bundled || cmpVer(v, bundled) >= 0)) return { bin: sys, source: 'system', version: v };
-  }
-  return { source: 'bundled', version: bundled };
+  const managed = managedVersion('claude') ? managedPaths.claude() : null;
+  return newest([
+    sys ? { bin: sys, source: 'system', version: await versionOf(sys) } : null,
+    managed ? { bin: managed, source: 'managed', version: managedVersion('claude') } : null,
+    noBundled ? null : { source: 'bundled', version: bundledClaudeVersion() },
+  ]) ?? (noBundled ? { bin: '/nonexistent/claude', source: 'missing' } : { source: 'bundled', version: bundledClaudeVersion() });
 }
 
 export async function pickCodex(configured?: string): Promise<BinChoice> {
@@ -103,11 +146,12 @@ export async function pickCodex(configured?: string): Promise<BinChoice> {
   const isBundled = (p: string) => {
     try { return !!bundledBin && realpathSync(p).startsWith(realpathSync(dirname(dirname(bundledBin)))); } catch { return false; }
   };
-  if (sys && !isBundled(sys)) {
-    const v = await versionOf(sys);
-    if (v && (!bundled || cmpVer(v, bundled) >= 0)) return { bin: sys, source: 'system', version: v };
-  }
-  return { bin: bundledBin ?? 'codex', source: 'bundled', version: bundled };
+  const managed = managedVersion('codex') ? managedPaths.codex() : null;
+  return newest([
+    sys && !isBundled(sys) ? { bin: sys, source: 'system', version: await versionOf(sys) } : null,
+    managed ? { bin: managed, source: 'managed', version: managedVersion('codex') } : null,
+    noBundled ? null : { bin: bundledBin ?? 'codex', source: 'bundled', version: bundled },
+  ]) ?? (noBundled ? { bin: '/nonexistent/codex', source: 'missing' } : { bin: bundledBin ?? 'codex', source: 'bundled', version: bundled });
 }
 
 /** newest version published to npm (null when offline) */

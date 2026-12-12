@@ -9,7 +9,7 @@ import {
   type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type PermissionResult, type PermissionUpdate,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, SessionMeta, Question, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
-import { type BinChoice, npmLatest, pickClaude, run } from '../bins.js';
+import { type BinChoice, installManaged, npmBin, npmLatest, pickClaude, run } from '../bins.js';
 import {
   type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer, type TeamApi,
   simpleDiff, toolKindFromName, truncate,
@@ -631,7 +631,7 @@ export class ClaudeDriver implements AgentDriver {
   async info(): Promise<AgentInfo> {
     if (this.bin && !existsSync(this.bin)) {
       return {
-        agent: 'claude', available: false, error: 'claude CLI를 찾을 수 없습니다 (npm i -g @anthropic-ai/claude-code)',
+        agent: 'claude', available: false, error: this.choice.source === 'missing' ? 'claude가 없습니다 · 설정 → 업데이트에서 설치' : 'claude CLI를 찾을 수 없습니다',
         models: FALLBACK_MODELS, efforts: EFFORTS, modes: MODES, defaultMode: 'default',
       };
     }
@@ -817,21 +817,30 @@ export class ClaudeDriver implements AgentDriver {
   async version(): Promise<VersionInfo> {
     const latest = await npmLatest('@anthropic-ai/claude-code');
     const c = this.choice;
+    const own = c.source === 'system';
     return {
-      current: c.version ?? '?', latest, source: c.source === 'bundled' ? 'AgentDeck에 포함' : c.bin,
-      canUpdate: c.source !== 'bundled' && !!c.bin,
-      note: c.source === 'bundled'
-        ? '서버에 claude CLI를 설치하면(curl -fsSL https://claude.ai/install.sh | bash) 그 버전을 쓰고, CLI가 스스로 업데이트됩니다'
-        : c.source === 'config' ? 'config.json의 claudeBin을 쓰는 중' : 'claude CLI가 스스로 업데이트되면 새 세션부터 바로 적용됩니다',
+      current: c.source === 'missing' ? '설치 안 됨' : c.version ?? '?', latest,
+      source: c.source === 'bundled' ? 'AgentDeck에 포함' : c.source === 'managed' ? 'AgentDeck이 업데이트한 사본' : c.source === 'missing' ? undefined : c.bin,
+      canUpdate: c.source !== 'config' && (own || !!npmBin()),
+      note: c.source === 'config' ? 'config.json의 claudeBin을 쓰는 중'
+        : own ? 'claude update로 업데이트합니다. 새 세션부터 적용됩니다'
+        : npmBin() ? `${c.source === 'missing' ? '설치하면' : '업데이트하면'} 최신 claude를 AgentDeck 폴더(~/.agentdeck/tools)에 받아 씁니다`
+        : '서버에 npm(Node.js)이 없어 여기서 업데이트할 수 없습니다',
     };
   }
 
   async update(): Promise<string> {
-    if (this.choice.source === 'bundled' || !this.bin) throw new Error('서버에 설치된 claude CLI가 없습니다');
-    const r = await run(this.bin, ['update'], { timeout: 5 * 60_000 });
+    if (this.choice.source === 'config') throw new Error('config.json의 claudeBin을 쓰는 중입니다');
+    let out: string;
+    if (this.choice.source === 'system' && this.bin) {
+      const r = await run(this.bin, ['update'], { timeout: 5 * 60_000 });
+      if (r.code !== 0) { await this.refresh(); throw new Error(r.out || 'claude update 실패'); }
+      out = r.out;
+    } else {
+      out = await installManaged('claude');
+    }
     await this.refresh();
-    if (r.code !== 0) throw new Error(r.out || 'claude update 실패');
-    return r.out;
+    return out;
   }
 
   restart() { this.refresh().catch(() => {}); }

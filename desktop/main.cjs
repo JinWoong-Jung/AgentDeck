@@ -118,9 +118,8 @@ async function startLocal() {
     AGENTDECK_PORT: String(port),
     AGENTDECK_HOST: '127.0.0.1',
     AGENTDECK_DESKTOP: '1',
-    // use the Mac's own CLIs: the app does not ship the large per-platform binaries
-    CLAUDE_BIN: which('claude') || '/nonexistent/claude',
-    CODEX_BIN: which('codex') || '/nonexistent/codex',
+    // the app does not ship the large per-platform binaries: the server uses the Mac's own CLIs,
+    // or copies it installs into ~/.agentdeck/tools (Settings → 업데이트)
   };
   const proc = spawn(process.execPath, [entry], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   const logFile = path.join(app.getPath('userData'), 'local-server.log');
@@ -323,8 +322,23 @@ function openServerWindow(id, title, url, partition) {
   win.loadURL(url);
   const c = conns.get(id) || {};
   conns.set(id, { ...c, window: win });
-  win.on('closed', () => { const cur = conns.get(id); if (cur) cur.window = null; });
+  win.on('closed', () => {
+    const cur = conns.get(id); if (cur) cur.window = null;
+    if (launcher && !launcher.isDestroyed()) launcher.webContents.send('servers:status', { id, text: '' });
+  });
   if (launcher && !launcher.isDestroyed()) launcher.webContents.send('servers:status', { id, text: '' });
+}
+
+function hasCli(kind) {
+  const tools = path.join(process.env.AGENTDECK_HOME || path.join(os.homedir(), '.agentdeck'), 'tools', 'node_modules');
+  return !!which(kind) || fs.existsSync(kind === 'claude'
+    ? path.join(tools, '@anthropic-ai', 'claude-code', 'bin', 'claude.exe')
+    : path.join(tools, '@openai', 'codex', 'bin', 'codex.js'));
+}
+
+function isOpen(id) {
+  const w = conns.get(id)?.window;
+  return !!w && !w.isDestroyed();
 }
 
 function wireLinks(win, baseUrl) {
@@ -472,6 +486,15 @@ async function appUpdate() {
 }
 
 ipcMain.handle('app:version', () => appVersion());
+// light / dark for every window (pages follow prefers-color-scheme, which follows nativeTheme)
+const prefsFile = () => path.join(app.getPath('userData'), 'prefs.json');
+function loadPrefs() { try { return JSON.parse(fs.readFileSync(prefsFile(), 'utf8')); } catch { return {}; } }
+ipcMain.handle('app:getTheme', () => loadPrefs().theme || 'system');
+ipcMain.handle('app:setTheme', (_e, t) => {
+  const theme = t === 'light' || t === 'dark' ? t : 'system';
+  nativeTheme.themeSource = theme;
+  try { fs.writeFileSync(prefsFile(), JSON.stringify({ ...loadPrefs(), theme })); } catch { /* ignore */ }
+});
 ipcMain.handle('app:update', () => appUpdate());
 ipcMain.handle('app:releasePage', async () => { try { shell.openExternal((await latestRelease()).page); } catch { shell.openExternal(`https://github.com/${REPO}/releases/latest`); } });
 
@@ -486,8 +509,8 @@ ipcMain.handle('server:reconnect', async (e) => {
 });
 
 ipcMain.handle('servers:list', guard(async () => ({
-  servers: loadServers().map((s) => ({ ...s, savedPassword: !!loadSecrets()[s.id] })), sshHosts: sshHosts(),
-  local: { claude: which('claude'), codex: which('codex') },
+  servers: loadServers().map((s) => ({ ...s, savedPassword: !!loadSecrets()[s.id], open: isOpen(s.id) })), sshHosts: sshHosts(),
+  local: { open: isOpen('local'), claude: hasCli('claude'), codex: hasCli('codex') },
   version: app.getVersion(),
 })));
 ipcMain.handle('servers:save', guard(async (s) => {
@@ -548,6 +571,8 @@ function buildMenu() {
 }
 
 app.whenReady().then(() => {
+  const theme = loadPrefs().theme;
+  if (theme === 'light' || theme === 'dark') nativeTheme.themeSource = theme;
   buildMenu();
   checkKeychain();
   showLauncher();

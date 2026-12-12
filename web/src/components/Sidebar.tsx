@@ -3,7 +3,7 @@ import clsx from 'clsx';
 import { Plus, Settings, Archive, Search, WifiOff, Network, Crown, Users, MoreHorizontal, Pin } from 'lucide-react';
 import type { AgentKind, SessionMeta, Team } from '../../../shared/types';
 import { actions, teamOf, toast, useStore } from '../store';
-import { AgentMark, StatusDot, basename, relTime, stateText } from './ui';
+import { AgentMark, StatusDot, ThemeToggle, basename, relTime, stateText } from './ui';
 import { UsagePanel } from './Usage';
 import { SessionMenu, type MenuAt } from './SessionMenu';
 
@@ -135,7 +135,10 @@ export function Sidebar({ currentId, currentTeam, onOpen, onOpenTeam, onNew, onS
     <div className="flex h-full flex-col bg-surface-2">
       <div className="pt-safe px-3 pb-2">
         <div className="flex h-12 items-center justify-between px-1">
-          <Logo />
+          <div className="flex items-center gap-1.5">
+            <Logo />
+            <ThemeToggle />
+          </div>
           <div className="flex items-center gap-1">
             {conn !== 'open' && <span title="서버 연결 끊김 · 재연결 중" className="text-warn"><WifiOff size={15} /></span>}
             <button onClick={onSettings} className="grid size-8 place-items-center rounded-[9px] text-muted hover:bg-tint hover:text-fg" title="설정"><Settings size={17} /></button>
