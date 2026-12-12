@@ -21,6 +21,7 @@ import { Updater } from './updater.js';
 import { setToolsDir } from './bins.js';
 import { PrefsStore } from './prefs.js';
 import { captureConsole, recentLog } from './logbuf.js';
+import { usageReport } from './usagelog.js';
 import { McpAuthManager, McpManager, ghStatus, getMemory, getPermissions, setMemory, setPermissions } from './agentconfig.js';
 import { networkInterfaces } from 'node:os';
 
@@ -291,6 +292,10 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   if (p === '/api/agent-config/mcp-status/codex') return json(res, 200, await codexDriver.mcpStatus());
   if (p === '/api/agent-config/apps/codex') return json(res, 200, await codexDriver.apps(url.searchParams.has('refetch')));
   if (p === '/api/agent-config/gh') return json(res, 200, await ghStatus());
+  if (p === '/api/usage-report' && method === 'GET') {
+    const h = Math.min(Math.max(Number(url.searchParams.get('hours')) || 5, 0.25), 24 * 7);
+    return json(res, 200, await usageReport(h, sessions.list()));
+  }
   const ma = p.match(/^\/api\/agent-config\/mcp-auth\/(claude|codex)\/([\w.-]+)\/(login|logout)$/);
   if (ma && method === 'POST') {
     const agent = ma[1] as AgentKind;

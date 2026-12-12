@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Bell, BellOff, LogOut, Send, RefreshCw, Loader2, Download, Laptop, User, SquarePlus, ShieldCheck, FileText, Plug,
-  Smartphone, Server, Folder, Trash2, Plus, Copy, X, Power,
+  Smartphone, Server, Folder, Trash2, Plus, Copy, X, Power, ChartColumn,
 } from 'lucide-react';
 import clsx from 'clsx';
 import QRCode from 'qrcode';
@@ -12,6 +12,7 @@ import { AccountRow, LoginDialog, loadAccounts, useAccounts } from './Account';
 import { FolderPicker } from './NewSession';
 import { effortOptions } from './Composer';
 import { McpTab } from './Mcp';
+import { UsageTab } from './UsageLog';
 
 const newer = (a?: string, b?: string) => {
   if (!a || !b) return false;
@@ -687,6 +688,7 @@ function AutostartSection() {
 
 const TABS = [
   ['account', '계정', User],
+  ['usage', '사용 내역', ChartColumn],
   ['defaults', '새 세션', SquarePlus],
   ['notify', '알림', Bell],
   ['permissions', '권한 규칙', ShieldCheck],
@@ -716,6 +718,7 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
         </nav>
         <div className="min-w-0 flex-1 overflow-y-auto p-5">
           {tab === 'account' && <AccountTab />}
+          {tab === 'usage' && <UsageTab />}
           {tab === 'defaults' && <DefaultsTab />}
           {tab === 'notify' && <NotifyTab />}
           {tab === 'permissions' && <PermissionsTab />}

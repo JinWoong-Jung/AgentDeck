@@ -328,3 +328,44 @@ export interface SlashCommand {
   /** argument hint, e.g. "<model>" */
   hint?: string;
 }
+
+// ---------- where the plan's usage went (from the CLIs' transcripts) ----------
+
+export interface UsageTokens { input: number; cacheWrite: number; cacheRead: number; output: number }
+
+export interface UsageSession {
+  agent: 'claude' | 'codex';
+  /** the CLI's session id */
+  id: string;
+  /** AgentDeck's session, when it has one */
+  deckId?: string;
+  title: string;
+  cwd?: string;
+  requests: number;
+  /** turns started by the user, and by another agent (team messages, reports) */
+  turns: { user: number; team: number };
+  tokens: UsageTokens;
+  /** price-weighted size (input-token equivalents), to compare sessions */
+  weight: number;
+  /** requests that wrote 50k+ tokens to the cache: the conversation was read again from scratch */
+  rebuilds: number;
+  /** largest context one request carried */
+  peakContext: number;
+  models: string[];
+  firstAt: number;
+  lastAt: number;
+}
+
+export interface UsageRequest {
+  agent: 'claude' | 'codex'; session: string; title: string; at: number; model?: string;
+  trigger: 'user' | 'team' | 'subagent'; tokens: UsageTokens; weight: number; context: number;
+}
+
+export interface UsageReport {
+  since: number; until: number; hours: number;
+  sessions: UsageSession[];
+  /** the heaviest single requests */
+  top: UsageRequest[];
+  totals: Record<'claude' | 'codex', { tokens: UsageTokens; weight: number; requests: number }>;
+  files: number;
+}
