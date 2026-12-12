@@ -82,6 +82,21 @@ function splitArgs(line: string): string[] {
 
 const validName = (n: string) => /^[\w.-]{1,64}$/.test(n);
 
+/** the token of the GitHub CLI's sign-in on this server, if any */
+async function ghToken(): Promise<string> {
+  const r = await run('gh', ['auth', 'token'], { timeout: 15_000 });
+  const t = r.stdout.trim();
+  if (r.code !== 0 || !t) throw new Error('이 서버의 gh에 로그인되어 있지 않습니다');
+  return t;
+}
+
+/** whether gh is signed in on this server, and as whom (the token itself never leaves the server) */
+export async function ghStatus(): Promise<{ available: boolean; user?: string }> {
+  const r = await run('gh', ['auth', 'status', '--hostname', 'github.com'], { timeout: 15_000 });
+  if (r.code !== 0) return { available: false };
+  return { available: true, user: r.out.match(/account\s+([\w-]+)/)?.[1] ?? r.out.match(/as\s+([\w-]+)/)?.[1] };
+}
+
 export class McpManager {
   constructor(
     private dataDir: string,
@@ -136,10 +151,20 @@ export class McpManager {
     if (a.type === 'http') {
       if (!/^https?:\/\//.test(a.url ?? '')) throw new Error('URL은 http(s)://로 시작해야 합니다');
       const clientId = a.clientId?.trim(), secret = a.clientSecret?.trim();
+      const port = a.callbackPort && Number.isInteger(a.callbackPort) && a.callbackPort > 1023 && a.callbackPort < 65536 ? a.callbackPort : undefined;
+      const token = a.tokenFromGh ? await ghToken() : a.token?.trim();
+      if (token !== undefined) {
+        if (!/^[\w.~+/=-]{8,}$/.test(token)) throw new Error('토큰 형식이 올바르지 않습니다');
+        const headers = { Authorization: `Bearer ${token}` };
+        if (agent === 'claude') await this.cli('claude', ['mcp', 'add-json', '-s', 'user', a.name, JSON.stringify({ type: 'http', url: a.url, headers })]);
+        else await this.codexWrite(`mcp_servers.${a.name}`, { url: a.url, http_headers: headers });
+        return;
+      }
       if (agent === 'claude') {
         if (clientId) {
           // the secret goes to Claude's credential store, not to ~/.claude.json
-          const r = await run(this.bin('claude'), ['mcp', 'add', '-s', 'user', '-t', 'http', '--client-id', clientId, ...(secret ? ['--client-secret'] : []), a.name, a.url!],
+          const r = await run(this.bin('claude'), ['mcp', 'add', '-s', 'user', '-t', 'http', '--client-id', clientId, ...(secret ? ['--client-secret'] : []),
+            ...(port ? ['--callback-port', String(port)] : []), a.name, a.url!],
             { timeout: 60_000, env: { ...process.env, ...(secret ? { MCP_CLIENT_SECRET: secret } : {}) } });
           if (r.code !== 0) throw new Error(r.out.split('\n').filter(Boolean).slice(-3).join('\n') || 'claude mcp add 실패');
         } else {

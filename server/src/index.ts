@@ -21,7 +21,7 @@ import { Updater } from './updater.js';
 import { setToolsDir } from './bins.js';
 import { PrefsStore } from './prefs.js';
 import { captureConsole, recentLog } from './logbuf.js';
-import { McpAuthManager, McpManager, getMemory, getPermissions, setMemory, setPermissions } from './agentconfig.js';
+import { McpAuthManager, McpManager, ghStatus, getMemory, getPermissions, setMemory, setPermissions } from './agentconfig.js';
 import { networkInterfaces } from 'node:os';
 
 captureConsole();
@@ -288,6 +288,9 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   }
   // MCP: live state (Claude), signing in and out
   if (p === '/api/agent-config/mcp-status/claude') return json(res, 200, await claudeDriver.mcpStatus());
+  if (p === '/api/agent-config/mcp-status/codex') return json(res, 200, await codexDriver.mcpStatus());
+  if (p === '/api/agent-config/apps/codex') return json(res, 200, await codexDriver.apps(url.searchParams.has('refetch')));
+  if (p === '/api/agent-config/gh') return json(res, 200, await ghStatus());
   const ma = p.match(/^\/api\/agent-config\/mcp-auth\/(claude|codex)\/([\w.-]+)\/(login|logout)$/);
   if (ma && method === 'POST') {
     const agent = ma[1] as AgentKind;

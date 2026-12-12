@@ -194,13 +194,20 @@ export function Select({ value, options, onChange, label, icon, align = 'left', 
   );
 }
 
+/** open modals, newest last: Esc closes only the top one */
+const modalStack: object[] = [];
+
 export function Modal({ open, onClose, children, title, wide }: { open: boolean; onClose: () => void; children: ReactNode; title?: string; wide?: boolean }) {
+  const close = useRef(onClose);
+  close.current = onClose;
   useEffect(() => {
     if (!open) return;
-    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    const me = {};
+    modalStack.push(me);
+    const k = (e: KeyboardEvent) => { if (e.key === 'Escape' && modalStack[modalStack.length - 1] === me) close.current(); };
     document.addEventListener('keydown', k);
-    return () => document.removeEventListener('keydown', k);
-  }, [open, onClose]);
+    return () => { document.removeEventListener('keydown', k); modalStack.splice(modalStack.indexOf(me), 1); };
+  }, [open]);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/35 backdrop-blur-[2px]" onClick={onClose}>

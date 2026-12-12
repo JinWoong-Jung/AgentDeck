@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { existsSync } from 'node:fs';
-import type { AccountState, LoginFlow, AgentInfo, AgentUsage, EventBody, ExistingSession, FileDiff, Question, SessionMeta, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
+import type { AccountState, AppEntry, LoginFlow, AgentInfo, McpLive, AgentUsage, EventBody, ExistingSession, FileDiff, Question, SessionMeta, SlashCommand, UsageWindow, VersionInfo } from '../../../shared/types.js';
 import { type BinChoice, bundledCodexBin, installManaged, isNpmGlobal, npmBin, npmLatest, pickCodex, run, withTimeout } from '../bins.js';
 import { type AgentDriver, type AgentRuntime, type AgentSink, type Attachment, type PermissionAnswer, truncate } from './base.js';
 
@@ -713,6 +713,46 @@ export class CodexDriver implements AgentDriver {
   /** write one value of ~/.codex/config.toml through the app-server */
   async configWrite(keyPath: string, value: unknown): Promise<void> {
     await withTimeout(this.server.call('config/value/write', { keyPath, value, mergeStrategy: 'upsert' }), 20000, '설정을 저장하지 못했습니다');
+  }
+
+  /** each MCP server's state: the app-server connects to them and lists their tools */
+  async mcpStatus(): Promise<McpLive[]> {
+    const out: McpLive[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 10; i++) {
+      const r: any = await withTimeout(this.server.call('mcpServerStatus/list', { detail: 'toolsAndAuthOnly', limit: 100, cursor }), 45000, 'MCP 상태를 확인하지 못했습니다');
+      for (const s of r?.data ?? []) {
+        // the ChatGPT apps run through Codex's own server; they are listed as apps
+        if (String(s.name).startsWith('codex_apps')) continue;
+        const tools = s.tools ? Object.keys(s.tools).length : undefined;
+        const needsAuth = s.authStatus === 'notLoggedIn' || s.runtimeStatus === 'authenticationRequired';
+        const status: McpLive['status'] = s.runtimeStatus === 'disabled' ? 'disabled'
+          : s.toolsError ? (needsAuth ? 'needs-auth' : 'failed')
+          : needsAuth && !tools ? 'needs-auth' : 'connected';
+        // rmcp errors carry the whole transport type name: keep the message
+        const error = status === 'failed' && s.toolsError ? String(s.toolsError).replace(/\s*Transport \[[^\s]*\]\s*/g, ' ').replace(/\s+/g, ' ').trim() : undefined;
+        out.push({ name: s.name, status, error, url: s.httpUrl ?? undefined, tools: status === 'connected' ? tools : undefined, source: s.pluginId ? 'plugin' : undefined });
+      }
+      cursor = r?.nextCursor ?? null;
+      if (!cursor) break;
+    }
+    return out;
+  }
+
+  /** the ChatGPT apps (connectors) of the signed-in account; empty without a ChatGPT sign-in */
+  async apps(refetch = false): Promise<AppEntry[]> {
+    const out: AppEntry[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 10; i++) {
+      const r: any = await withTimeout(this.server.call('app/list', { limit: 200, cursor, forceRefetch: refetch }), 45000, '앱 목록을 받지 못했습니다');
+      for (const a of r?.data ?? []) out.push({
+        id: a.id, name: a.name, description: a.description ?? undefined, logoUrl: a.logoUrl ?? undefined,
+        installUrl: a.installUrl ?? undefined, accessible: !!a.isAccessible, enabled: a.isEnabled !== false,
+      });
+      cursor = r?.nextCursor ?? null;
+      if (!cursor) break;
+    }
+    return out;
   }
 
   // ---------- account ----------

@@ -86,7 +86,7 @@ No terminal on the server needed. Sessions keep running after you close the app.
 
 ### Connect your tools
 
-Add Notion, GitHub, Linear, Figma, Gmail, Google Drive and more with one click, then sign in right from Settings, even when the agents run on a remote server.
+Notion, Canva, GitHub, Slack, Gmail, Google Drive, Google Docs and LinkedIn, with each one's status for Claude and Codex side by side. Services you connected on claude.ai or ChatGPT are picked up as they are; the rest sign in right from Settings, even when the agents run on a remote server.
 
 Settings also cover new-session defaults, notifications, permission rules, `CLAUDE.md` / `AGENTS.md`, server logs and updates.
 

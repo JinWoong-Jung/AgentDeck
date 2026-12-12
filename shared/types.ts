@@ -138,14 +138,21 @@ export interface McpEntry {
   managed?: string;
 }
 
-/** Claude: live state of each MCP server, from a short-lived CLI */
+/** live state of each MCP server: Claude from a short-lived CLI, Codex from its app-server */
 export interface McpLive { name: string; status: 'connected' | 'failed' | 'needs-auth' | 'pending' | 'disabled'; error?: string; source?: string; url?: string; tools?: number }
 
 export interface McpAddReq {
   name: string; type: 'stdio' | 'http'; command?: string; url?: string; env?: string[];
   /** a pre-registered OAuth client (e.g. Google Workspace), for servers that offer no automatic registration */
   clientId?: string; clientSecret?: string;
+  /** the fixed localhost port that client's redirect URI names (Slack: 3118) */
+  callbackPort?: number;
+  /** a token sent as Authorization: Bearer (GitHub); fromGh takes it from the server's gh login instead */
+  token?: string; tokenFromGh?: boolean;
 }
+
+/** Codex: an app (ChatGPT connector) the account can use; connected ones reach Codex without any setup */
+export interface AppEntry { id: string; name: string; description?: string; logoUrl?: string; installUrl?: string; accessible: boolean; enabled: boolean }
 
 /** signing an MCP server in: open url, then paste the address the browser ends on (unless it completes by itself) */
 export interface McpAuthFlow {
