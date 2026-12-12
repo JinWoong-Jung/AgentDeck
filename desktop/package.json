@@ -1,7 +1,7 @@
 {
   "name": "agentdeck-desktop",
   "productName": "AgentDeck",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "AgentDeck desktop: Claude Code + Codex on your Mac and your servers",
   "main": "main.cjs",
   "author": "JinWoong Jung",
