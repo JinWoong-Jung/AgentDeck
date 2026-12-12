@@ -282,32 +282,55 @@ function Step({ n, title, children }: { n: number; title: string; children: Reac
   );
 }
 
-/** sign an MCP server in: open the service's page, then paste the address the browser ends on */
+type Desk = { oauthForward?: (port: number) => Promise<{ ok: boolean; mode?: 'same' | 'ssh'; error?: string }>; oauthUnforward?: (port: number) => Promise<void> };
+const desk = () => (window as any).agentdeck as Desk | undefined;
+
+/**
+ * sign an MCP server in: open the service's page and allow access. The service sends the browser back to
+ * localhost on the server, where the CLI waits: the Mac app forwards that port over SSH so it just finishes;
+ * elsewhere (a phone, a URL server) the user pastes the address the browser ended on.
+ */
 function AuthDialog({ agent, name, onClose }: { agent: AgentKind; name: string; onClose: (done: boolean) => void }) {
   const [flow, setFlow] = useState<McpAuthFlow | null>(null);
   const [err, setErr] = useState('');
   const [cb, setCb] = useState('');
   const [sending, setSending] = useState(false);
+  // 'auto': the browser's return reaches the server by itself
+  const [route, setRoute] = useState<'auto' | 'paste' | null>(null);
+  const [routeNote, setRouteNote] = useState('');
+  const [showPaste, setShowPaste] = useState(false);
   const flowRef = useRef<McpAuthFlow | null>(null);
   flowRef.current = flow;
 
   useEffect(() => {
     let alive = true;
+    let forwarded: number | undefined;
     api<McpAuthFlow>(`/api/agent-config/mcp-auth/${agent}/${encodeURIComponent(name)}/login`, { method: 'POST' })
-      .then((f) => alive && setFlow(f)).catch((e) => alive && setErr(e.message));
+      .then(async (f) => {
+        if (!alive) return;
+        const d = desk();
+        if (f.callbackPort && d?.oauthForward) {
+          const r = await d.oauthForward(f.callbackPort).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+          if (r.ok) { if ((r as any).mode === 'ssh') forwarded = f.callbackPort; setRoute('auto'); }
+          else { setRoute('paste'); setRouteNote(r.error ?? ''); }
+        } else setRoute('paste');
+        if (alive) setFlow(f);
+      }).catch((e) => alive && setErr(e.message));
     return () => {
       alive = false;
       const f = flowRef.current;
       if (f && !f.done) api(`/api/agent-config/mcp-auth/${f.id}`, { method: 'DELETE' }).catch(() => {});
+      // let the CLI answer the browser first
+      if (forwarded) { const p = forwarded; setTimeout(() => desk()?.oauthUnforward?.(p), 3000); }
     };
   }, [agent, name]);
 
-  // it may finish without a paste (a browser on the server itself)
+  // the browser's return (forwarded, or a browser on the server) finishes it without a paste
   useEffect(() => {
     if (!flow || flow.done || flow.error) return;
     const t = setInterval(() => {
       api<McpAuthFlow>(`/api/agent-config/mcp-auth/${flow.id}`).then(setFlow).catch(() => {});
-    }, 2000);
+    }, 1500);
     return () => clearInterval(t);
   }, [flow?.id, flow?.done, flow?.error]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -320,6 +343,18 @@ function AuthDialog({ agent, name, onClose }: { agent: AgentKind; name: string; 
   }
 
   const done = !!flow?.done;
+  const paste = (
+    <>
+      <p className="mb-2 text-[12px] leading-relaxed text-faint">
+        허용하면 브라우저가 <code>localhost</code> 페이지로 넘어가며 “연결할 수 없음”이 뜹니다. 정상이니, 그때 <b className="font-medium text-muted">주소창의 주소 전체</b>를 복사해 여기에 붙여 넣으세요.
+      </p>
+      <div className="flex gap-2">
+        <input value={cb} onChange={(e) => setCb(e.target.value)} spellCheck={false} placeholder="http://localhost:…/callback?code=…"
+          onKeyDown={(e) => { if (e.key === 'Enter') submit(); }} className={clsx(input, 'font-mono')} />
+        <Button size="sm" variant="ink" disabled={!cb.trim() || sending} onClick={submit}>{sending && <Loader2 size={13} className="animate-spin" />}완료</Button>
+      </div>
+    </>
+  );
   return (
     <Modal open onClose={() => onClose(done)} title={`${name} 인증 · ${agentLabel(agent)}`}>
       <div className="space-y-5 p-5">
@@ -327,7 +362,7 @@ function AuthDialog({ agent, name, onClose }: { agent: AgentKind; name: string; 
           <div className="flex flex-col items-center gap-2 py-4 text-center">
             <span className="grid size-10 place-items-center rounded-full bg-ok-soft text-ok"><Check size={20} /></span>
             <div className="text-[15px] font-semibold">인증했습니다</div>
-            <div className="text-[13px] text-muted">새로 여는 세션부터 {name}을(를) 쓸 수 있습니다.</div>
+            <div className="text-[13px] text-muted">새로 여는 세션부터 {name}을(를) 쓸 수 있습니다. 브라우저 탭은 닫아도 됩니다.</div>
           </div>
         ) : !flow ? (
           err ? <div className="text-[13px] text-err">{err}</div>
@@ -341,17 +376,21 @@ function AuthDialog({ agent, name, onClose }: { agent: AgentKind; name: string; 
               </div>
               <p className="mt-1.5 text-[12px] leading-relaxed text-faint">서비스에 로그인하고 접근을 허용해 주세요.</p>
             </Step>
-            <Step n={2} title="마지막 주소 붙여 넣기">
-              <p className="mb-2 text-[12px] leading-relaxed text-faint">
-                허용하면 브라우저가 <code>localhost</code>나 <code>127.0.0.1</code> 페이지로 넘어가며 “연결할 수 없음”이 뜹니다. 정상이니, 그때 <b className="font-medium text-muted">주소창의 주소 전체</b>를 복사해 여기에 붙여 넣으세요.
-                (이 서버에서 바로 연 브라우저라면 자동으로 끝납니다.)
-              </p>
-              <div className="flex gap-2">
-                <input value={cb} onChange={(e) => setCb(e.target.value)} spellCheck={false} placeholder="http://localhost:…/callback?code=…"
-                  onKeyDown={(e) => { if (e.key === 'Enter') submit(); }} className={clsx(input, 'font-mono')} />
-                <Button size="sm" variant="ink" disabled={!cb.trim() || sending} onClick={submit}>{sending && <Loader2 size={13} className="animate-spin" />}완료</Button>
-              </div>
-            </Step>
+            {route === 'auto' ? (
+              <Step n={2} title="허용하면 자동으로 끝납니다">
+                <div className="flex items-center gap-2 text-[12.5px] text-muted"><Loader2 size={13} className="animate-spin" />브라우저에서 허용하기를 기다리는 중…</div>
+                {showPaste ? <div className="mt-3">{paste}</div> : (
+                  <button onClick={() => setShowPaste(true)} className="mt-2 text-[12px] text-faint underline underline-offset-2 hover:text-fg">
+                    허용했는데 “연결할 수 없음”이 뜨나요? 주소 붙여 넣기
+                  </button>
+                )}
+              </Step>
+            ) : (
+              <Step n={2} title="마지막 주소 붙여 넣기">
+                {paste}
+                {routeNote && <p className="mt-2 text-[11.5px] text-faint">자동 연결을 못 했습니다: {routeNote}</p>}
+              </Step>
+            )}
             {(err || flow.error) && <div className="rounded-[10px] bg-err/10 px-3 py-2 text-[12.5px] text-err">{err || flow.error}</div>}
           </>
         )}

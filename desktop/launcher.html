@@ -222,13 +222,14 @@ function row(id, { name, line, kind, tags = '', editable, open, mono = true }) {
         <button class="btn go" data-act="connect" ${st ? 'disabled' : ''}>${open ? '창 보기' : '열기'}</button>
       </div>
     </div>
-    ${er ? `<div class="msg"><span class="grow">${esc(er.error)}</span>${er.canStart ? '<button class="btn" data-act="start">원격에서 시작</button>' : ''}</div>` : ''}`);
+    ${er ? `<div class="msg"><span class="grow">${esc(er.error)}</span>${er.canInstall ? '<button class="btn go" data-act="install">서버에 설치</button>' : er.canStart ? '<button class="btn" data-act="start">원격에서 시작</button>' : ''}</div>` : ''}`);
   const item = frag.querySelector('.item');
   const go = () => { if (!status[id]) run(id, () => api.connect(id)); };
   item.addEventListener('click', (e) => { if (!e.target.closest('button')) go(); });
   item.querySelector('[data-act=connect]').onclick = go;
   item.querySelector('[data-act=edit]')?.addEventListener('click', () => openEdit(state.servers.find((s) => s.id === id)));
   frag.querySelector('[data-act=start]')?.addEventListener('click', () => run(id, () => api.startRemote(id)));
+  frag.querySelector('[data-act=install]')?.addEventListener('click', () => run(id, () => api.install(id)));
   return frag;
 }
 
@@ -238,7 +239,7 @@ async function run(id, fn) {
   render();
   const r = await fn();
   delete status[id];
-  if (!r?.ok) errors[id] = { error: r?.error || '연결하지 못했습니다', canStart: !!r?.canStart };
+  if (!r?.ok) errors[id] = { error: r?.error || '연결하지 못했습니다', canStart: !!r?.canStart, canInstall: !!r?.canInstall };
   refresh();
 }
 

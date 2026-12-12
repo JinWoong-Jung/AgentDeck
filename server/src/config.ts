@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createServer } from 'node:net';
 
 export interface Config {
   dataDir: string;
@@ -22,7 +23,22 @@ function expand(p: string): string {
   return p.startsWith('~') ? join(homedir(), p.slice(1)) : p;
 }
 
-export function loadConfig(): Config {
+function portFree(port: number, host: string): Promise<boolean> {
+  return new Promise((res) => {
+    const s = createServer();
+    s.once('error', () => res(false));
+    s.listen(port, host, () => s.close(() => res(true)));
+  });
+}
+
+/** the first run on a shared server: 8787 may be someone else's AgentDeck, so take the next free one */
+async function pickPort(host: string): Promise<number> {
+  for (let p = 8787; p < 8807; p++) if (await portFree(p, host)) return p;
+  for (let i = 0; i < 50; i++) { const p = 18000 + Math.floor(Math.random() * 2000); if (await portFree(p, host)) return p; }
+  return 8787;
+}
+
+export async function loadConfig(): Promise<Config> {
   const dataDir = resolve(expand(process.env.AGENTDECK_HOME || '~/.agentdeck'));
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const file = join(dataDir, 'config.json');
@@ -33,6 +49,7 @@ export function loadConfig(): Config {
   // Only values that came from the file (plus a generated token) are written back:
   // environment overrides such as a temporary port must not stick.
   if (!saved.token && !process.env.AGENTDECK_TOKEN) saved.token = randomBytes(24).toString('base64url');
+  if (!saved.port && !process.env.AGENTDECK_PORT) saved.port = await pickPort(process.env.AGENTDECK_HOST || saved.host || '127.0.0.1');
   const cfg: Config = {
     dataDir,
     host: process.env.AGENTDECK_HOST || saved.host || '127.0.0.1',
@@ -43,7 +60,7 @@ export function loadConfig(): Config {
     codexBin: process.env.CODEX_BIN || saved.codexBin,
     vapid: saved.vapid,
   };
-  writeFileSync(file, JSON.stringify({ port: 8787, ...saved }, null, 2), { mode: 0o600 });
+  writeFileSync(file, JSON.stringify(saved, null, 2), { mode: 0o600 });
   try { chmodSync(file, 0o600); } catch { /* ignore */ }
   return cfg;
 }

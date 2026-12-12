@@ -148,7 +148,11 @@ export interface McpAddReq {
 }
 
 /** signing an MCP server in: open url, then paste the address the browser ends on (unless it completes by itself) */
-export interface McpAuthFlow { id: string; agent: AgentKind; name: string; url: string; startedAt: number; done?: boolean; error?: string }
+export interface McpAuthFlow {
+  id: string; agent: AgentKind; name: string; url: string; startedAt: number; done?: boolean; error?: string;
+  /** where the service sends the browser back (http://localhost:PORT/callback on the server); the Mac app forwards PORT over SSH */
+  redirectUri?: string; callbackPort?: number;
+}
 
 export interface VersionInfo {
   /** what is running now */

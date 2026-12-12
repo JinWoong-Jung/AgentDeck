@@ -39,17 +39,17 @@ function Row({ s, active, onOpen, onMenu, menuOpen }: {
           {s.pinned && <Pin size={11} className="shrink-0 text-faint" />}<span className="truncate">{s.title}</span>
         </span>
         <span className="flex items-center gap-1.5 text-[11.5px] text-faint">
-          <StatusDot s={s} className="size-1.5" />
-          <span className={clsx(s.pending ? 'text-warn' : s.state === 'running' && 'text-ok')}>{stateText(s)}</span>
-          <span>·</span>
+          <StatusDot s={s} className="size-1.5 shrink-0" />
+          <span className={clsx('shrink-0 whitespace-nowrap', s.pending ? 'text-warn' : s.state === 'running' && 'text-ok')}>{stateText(s)}</span>
+          <span className="shrink-0">·</span>
           {t ? (
             <span className="flex min-w-0 items-center gap-0.5 truncate font-medium text-muted"
               title={`${t.team.name} · ${t.lead ? '메인 에이전트' : `서브에이전트${t.role ? ` (${t.role})` : ''}`}`}>
               {t.lead ? <Crown size={11} className="shrink-0" /> : <Network size={11} className="shrink-0" />}
               <span className="truncate">{t.team.name}</span>
             </span>
-          ) : <span className="truncate">{basename(s.cwd)}</span>}
-          <span className="ml-auto shrink-0">{relTime(s.updatedAt)}</span>
+          ) : <span className="min-w-0 truncate">{basename(s.cwd)}</span>}
+          <span className="ml-auto shrink-0 whitespace-nowrap pl-1">{relTime(s.updatedAt)}</span>
         </span>
       </span>
     </button>

@@ -20,6 +20,36 @@ const newer = (a?: string, b?: string) => {
   return false;
 };
 
+interface RemoteStatus {
+  bundled: boolean;
+  tailscale: { installed: boolean; running: boolean; dnsName?: string; serveUrl?: string; error?: string };
+  autostart: { available: boolean; enabled: boolean; linger: boolean; underSystemd: boolean; note?: string };
+}
+type RemoteResult = { ok: boolean; url?: string; needsSudo?: boolean; error?: string };
+
+/** asks for the server account's sudo password when a step needs root; passed on once, never stored */
+function SudoBox({ busy, onSubmit, onCancel }: { busy: boolean; onSubmit: (pw: string) => void; onCancel: () => void }) {
+  const [pw, setPw] = useState('');
+  return (
+    <div className="mt-2 rounded-[10px] border border-line bg-tint/50 p-3">
+      <div className="mb-2 text-[12px] text-muted">서버 계정의 sudo 비밀번호 (이번 한 번만 쓰고 저장하지 않습니다)</div>
+      <div className="flex gap-2">
+        <input type="password" autoFocus value={pw} onChange={(e) => setPw(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && pw) onSubmit(pw); }}
+          className="h-9 w-full rounded-[9px] border border-line bg-bg px-2.5 text-[13px] outline-none focus:border-line-strong" />
+        <Button size="sm" variant="ink" disabled={!pw || busy} onClick={() => onSubmit(pw)}>{busy && <Loader2 size={13} className="animate-spin" />}확인</Button>
+        <Button size="sm" variant="ghost" onClick={onCancel}>취소</Button>
+      </div>
+    </div>
+  );
+}
+
+function useRemote() {
+  const [st, setSt] = useState<RemoteStatus | null>(null);
+  const load = () => api<RemoteStatus>('/api/server/remote').then(setSt).catch(() => {});
+  useEffect(() => { load(); }, []);
+  return [st, load] as const;
+}
+
 type DesktopApi = { appVersion?: () => Promise<{ current: string; latest?: string; canUpdate: boolean; note?: string }>; appUpdate?: () => Promise<{ ok: boolean; error?: string }> };
 
 function UpdateRow({ icon, name, v, outdated, busy, onUpdate, extra }: {
@@ -483,11 +513,50 @@ function PairTab() {
     QRCode.toDataURL(link, { margin: 1, width: 440, errorCorrectionLevel: 'M' }).then(setQr).catch(() => setQr(''));
   }, [link, show]);
   const saved = (prefs.publicUrl ?? '') === url.replace(/\/+$/, '');
+  const [remote, reloadRemote] = useRemote();
+  const [tsBusy, setTsBusy] = useState(false);
+  const [tsSudo, setTsSudo] = useState(false);
+  const [tsErr, setTsErr] = useState('');
+  async function serve(password?: string) {
+    setTsBusy(true); setTsErr('');
+    try {
+      const r = await api<RemoteResult>('/api/server/tailscale-serve', { json: { password } });
+      if (r.ok) {
+        setTsSudo(false);
+        if (r.url) { setUrl(r.url); toast('HTTPS 주소를 만들었습니다'); }
+        await api<Prefs>('/api/prefs').then((p) => useStore.setState({ prefs: p })).catch(() => {});
+        reloadRemote();
+      } else { setTsErr(r.error ?? '실패했습니다'); setTsSudo(!!r.needsSudo); }
+    } catch (e: any) { setTsErr(e.message); }
+    setTsBusy(false);
+  }
+  const ts = remote?.tailscale;
 
   return (
     <>
+      {remote && !remote.bundled && (
+        <Section title="HTTPS 주소 (Tailscale)"
+          hint="휴대폰과 이 서버가 같은 Tailscale 계정에 있으면, 이 주소로 어디서나 접속하고 푸시 알림도 받을 수 있습니다. 공개 인터넷에는 열리지 않습니다.">
+          {!ts?.installed ? <div className="text-[12.5px] text-faint">이 서버에는 Tailscale이 설치되어 있지 않습니다.</div>
+            : !ts.running ? <div className="text-[12.5px] text-faint">Tailscale이 꺼져 있거나 로그인되어 있지 않습니다{ts.error ? ` (${ts.error})` : ''}.</div>
+            : ts.serveUrl ? (
+              <div className="flex items-center gap-2 text-[12.5px]">
+                <span className="rounded-full bg-ok-soft px-2 py-0.5 text-[11.5px] text-ok">켜짐</span>
+                <code className="truncate font-mono text-fg">{ts.serveUrl}</code>
+                {url !== ts.serveUrl && <Button size="sm" variant="outline" onClick={() => setUrl(ts.serveUrl!)}>이 주소 쓰기</Button>}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="ink" disabled={tsBusy} onClick={() => serve()}>{tsBusy && !tsSudo && <Loader2 size={13} className="animate-spin" />}HTTPS 주소 만들기</Button>
+                <span className="text-[12px] text-faint">https://{ts.dnsName ?? '…ts.net'}</span>
+              </div>
+            )}
+          {tsErr && <div className="mt-2 text-[12px] text-err">{tsErr}</div>}
+          {tsSudo && <SudoBox busy={tsBusy} onSubmit={(pw) => serve(pw)} onCancel={() => { setTsSudo(false); setTsErr(''); }} />}
+        </Section>
+      )}
       <Section title="휴대폰·다른 기기 연결"
-        hint="휴대폰 카메라로 QR을 찍으면 이 서버에 바로 로그인됩니다. 휴대폰이 이 주소에 닿을 수 있어야 합니다(같은 Wi‑Fi나 Tailscale). 푸시 알림은 HTTPS 주소(tailscale serve)에서만 됩니다.">
+        hint="휴대폰 카메라로 QR을 찍으면 이 서버에 바로 로그인됩니다. 휴대폰이 이 주소에 닿을 수 있어야 하고, 푸시 알림은 HTTPS 주소에서만 됩니다.">
         <label className="mb-1 block text-[12.5px] text-muted">접속 주소</label>
         <div className="flex gap-2">
           <input value={url} onChange={(e) => setUrl(e.target.value)} spellCheck={false} className={clsx(input, 'font-mono')} placeholder="https://pixel-lab.tailnet.ts.net" />
@@ -571,6 +640,7 @@ function ServerTab() {
           <span>켜진 지 <span className="text-fg">{up < 60 ? `${up}분` : up < 1440 ? `${Math.floor(up / 60)}시간 ${up % 60}분` : `${Math.floor(up / 1440)}일`}</span></span>
         </div>
       </Section>
+      <AutostartSection />
       <Section title="최근 로그" hint="서버가 켜진 뒤 출력한 마지막 400줄입니다. 3초마다 새로 읽습니다.">
         <pre ref={pre} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24; }}
           className="h-[48dvh] min-h-[240px] overflow-auto whitespace-pre-wrap break-all rounded-[10px] bg-tint px-3 py-2 font-mono text-[11px] leading-relaxed text-muted">
@@ -578,6 +648,38 @@ function ServerTab() {
         </pre>
       </Section>
     </>
+  );
+}
+
+function AutostartSection() {
+  const [remote, reload] = useRemote();
+  const [busy, setBusy] = useState(false);
+  const [sudo, setSudo] = useState(false);
+  const [err, setErr] = useState('');
+  if (!remote || remote.bundled) return null;
+  const a = remote.autostart;
+  async function set(enable: boolean, password?: string) {
+    setBusy(true); setErr('');
+    try {
+      const r = await api<RemoteResult>('/api/server/autostart', { json: { enable, password } });
+      if (r.ok) { setSudo(false); toast(enable ? '재부팅 후에도 켜지도록 했습니다' : '자동 시작을 껐습니다'); }
+      else { setErr(r.error ?? '실패했습니다'); setSudo(!!r.needsSudo); }
+    } catch (e: any) { setErr(e.message); }
+    setBusy(false);
+    reload();
+  }
+  return (
+    <Section title="자동 시작">
+      <Row title="서버가 재부팅돼도 AgentDeck 켜 두기"
+        sub={!a.available ? a.note : a.enabled ? (a.linger ? '켜져 있습니다. 아무도 로그인하지 않아도 부팅 때 켜집니다.' : '켜져 있습니다. 다만 이 계정이 로그인해야 켜집니다.') : 'systemd 사용자 서비스로 등록합니다. 지금 켜져 있는 서버는 그대로 둡니다.'}>
+        {busy ? <Loader2 size={15} className="animate-spin text-faint" /> : <Switch on={a.enabled} disabled={!a.available} onChange={(v) => set(v)} />}
+      </Row>
+      {a.available && a.enabled && !a.linger && !sudo && (
+        <button onClick={() => setSudo(true)} className="mt-1 text-[12px] text-faint underline underline-offset-2 hover:text-fg">로그인 없이도 켜지게 하기 (sudo 필요)</button>
+      )}
+      {err && <div className="mt-2 text-[12px] text-err">{err}</div>}
+      {sudo && <SudoBox busy={busy} onSubmit={(pw) => set(true, pw)} onCancel={() => { setSudo(false); setErr(''); }} />}
+    </Section>
   );
 }
 

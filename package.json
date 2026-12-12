@@ -1,6 +1,6 @@
 {
   "name": "agentdeck",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "description": "Self-hosted web UI to drive Claude Code and Codex on your own server",
   "type": "module",

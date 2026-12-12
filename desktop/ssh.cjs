@@ -211,6 +211,31 @@ class SshHub {
     return port;
   }
 
+  /**
+   * the same port on this Mac reaches localhost:port on the server, for a sign-in page that sends the
+   * browser back to http://localhost:port/… where the server's CLI is waiting. Closed with unforwardSame.
+   */
+  async forwardSame(id, port) {
+    const m = this.masters.get(id);
+    if (!m) throw new Error('연결되어 있지 않습니다');
+    m.same = m.same || new Set();
+    if (m.same.has(port)) return;
+    await new Promise((resolve, reject) => {
+      execFile('ssh', ['-S', m.sock, '-O', 'forward', '-L', `${port}:localhost:${port}`, m.host], { timeout: 10000 },
+        (err, _o, stderr) => (err ? reject(new Error(`이 Mac의 ${port}번 포트를 열지 못했습니다. ${tidy(stderr)}`)) : resolve()));
+    });
+    m.same.add(port);
+  }
+
+  unforwardSame(id, port) {
+    const m = this.masters.get(id);
+    if (!m?.same?.has(port)) return Promise.resolve();
+    m.same.delete(port);
+    return new Promise((resolve) => {
+      execFile('ssh', ['-S', m.sock, '-O', 'cancel', '-L', `${port}:localhost:${port}`, m.host], { timeout: 10000 }, () => resolve());
+    });
+  }
+
   close(id) {
     const m = this.masters.get(id);
     if (!m) return;

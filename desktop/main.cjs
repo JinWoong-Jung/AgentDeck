@@ -205,10 +205,84 @@ function sshHub() {
 }
 
 const START_FAIL = {
-  3: (dir) => `원격에 ${dir} 폴더가 없습니다. 서버 설정의 설치 경로를 확인해 주세요.`,
-  4: (dir) => `원격 ${dir}에 빌드된 AgentDeck이 없습니다. README대로 설치하고 npm run build 했는지 확인해 주세요.`,
-  5: () => '원격에서 node를 찾지 못했습니다. node 22 이상을 설치해 주세요.',
+  3: (dir) => `원격에 AgentDeck이 설치되어 있지 않습니다 (${dir} 없음). “서버에 설치”를 누르면 앱이 설치합니다.`,
+  4: (dir) => `원격 ${dir}에 빌드된 AgentDeck이 없습니다. “서버에 설치”를 누르면 앱이 마저 설치합니다.`,
+  5: () => '원격에 Node.js가 없습니다. “서버에 설치”를 누르면 앱이 사용자 폴더에 Node.js와 AgentDeck을 설치합니다.',
 };
+const failed = (msg, extra) => Object.assign(new Error(msg), extra);
+
+// finds node: on PATH, from nvm, or the copy this app installed in ~/.agentdeck/node
+const FIND_NODE = 'NODE=$(command -v node || ls -d "$HOME"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -1); '
+  + '{ [ -n "$NODE" ] && "$NODE" -e "process.exit(+process.versions.node.split(\'.\')[0] >= 20 ? 0 : 1)" 2>/dev/null; } || NODE=; '
+  + '[ -n "$NODE" ] || { [ -x "$HOME/.agentdeck/node/bin/node" ] && NODE="$HOME/.agentdeck/node/bin/node"; }';
+
+/** run a script in the user's login shell (their PATH: conda, nvm, ...), or plain sh if that shell setup fails */
+async function remoteScript(id, script, timeoutMs) {
+  // the marker tells a failing script from a shell setup that never got to run it
+  const MARK = '__agentdeck_ran__';
+  const body = `echo ${MARK}\n${script}`;
+  let r = await sshHub().exec(id, `\${SHELL:-/bin/bash} -lic ${shq(body)} < /dev/null`, timeoutMs);
+  if (!r.stdout.includes(MARK)) r = await sshHub().exec(id, `/bin/sh -c ${shq(body)}`, timeoutMs);
+  return { ...r, stdout: r.stdout.replace(`${MARK}\n`, '') };
+}
+const lastLines = (r, n = 6) => (r.stderr || r.stdout).trim().split('\n').slice(-n).join('\n');
+
+/**
+ * Install AgentDeck on the server without a terminal there: Node.js into ~/.agentdeck/node when the server
+ * has none (or an old one), then git clone, npm install and the build. Needs git and curl or wget.
+ */
+async function remoteInstall(id, server) {
+  const dir = server.remoteDir || '~/AgentDeck';
+  const step = (t) => sendStatus(id, t);
+  step(`${server.host}에 SSH 연결 중…`);
+  await sshHub().ensure(id, server.host);
+
+  step('서버 확인 중…');
+  const probe = await remoteScript(id, `${FIND_NODE}; echo "node=$NODE"; command -v git >/dev/null && echo git=1; `
+    + 'command -v curl >/dev/null && echo curl=1; command -v wget >/dev/null && echo wget=1; uname -sm', 30000);
+  const out = probe.stdout;
+  const has = (k) => new RegExp(`^${k}=1$`, 'm').test(out);
+  if (!has('git')) throw failed('서버에 git이 없습니다. 서버 관리자에게 git 설치를 부탁해 주세요 (예: sudo apt install git).');
+  if (!/^node=\S/m.test(out)) {
+    if (!has('curl') && !has('wget')) throw failed('서버에 Node.js도, 내려받을 curl·wget도 없습니다.');
+    const m = out.match(/^(Linux|Darwin) (\S+)$/m);
+    const os_ = m?.[1] === 'Darwin' ? 'darwin' : 'linux';
+    const arch = { x86_64: 'x64', amd64: 'x64', aarch64: 'arm64', arm64: 'arm64' }[m?.[2]];
+    if (!m || !arch) throw failed(`이 서버(${out.trim().split('\n').pop()})용 Node.js는 자동으로 설치하지 못합니다.`);
+    step('Node.js 내려받는 중…');
+    const get = has('curl') ? 'curl -fsSL' : 'wget -qO-';
+    const base = 'https://nodejs.org/dist/latest-v22.x';
+    const r = await remoteScript(id, [
+      'set -e',
+      `F=$(${get} ${base}/SHASUMS256.txt | grep -o 'node-v[0-9.]*-${os_}-${arch}.tar.gz' | head -1)`,
+      '[ -n "$F" ] || { echo "Node.js 파일을 찾지 못했습니다" >&2; exit 1; }',
+      'rm -rf "$HOME/.agentdeck/node.tmp" && mkdir -p "$HOME/.agentdeck/node.tmp"',
+      `${get} "${base}/$F" | tar xz -C "$HOME/.agentdeck/node.tmp" --strip-components=1`,
+      'rm -rf "$HOME/.agentdeck/node" && mv "$HOME/.agentdeck/node.tmp" "$HOME/.agentdeck/node"',
+      '"$HOME/.agentdeck/node/bin/node" --version',
+    ].join('\n'), 5 * 60_000);
+    if (r.code !== 0) throw failed(`Node.js를 설치하지 못했습니다:\n${lastLines(r)}`);
+  }
+
+  const d = remotePath(dir);
+  step('AgentDeck 내려받는 중…');
+  const c = await remoteScript(id, [
+    `if [ -d ${d}/.git ]; then cd ${d} && git pull --ff-only || true;`,
+    `elif [ -e ${d} ] && [ -n "$(ls -A ${d} 2>/dev/null)" ]; then echo "${dir}에 다른 파일이 있습니다. 서버 설정에서 다른 설치 경로를 정해 주세요" >&2; exit 1;`,
+    `else git clone https://github.com/${REPO}.git ${d}; fi`,
+  ].join('\n'), 5 * 60_000);
+  if (c.code !== 0) throw failed(`AgentDeck을 내려받지 못했습니다:\n${lastLines(c)}`);
+
+  step('의존성 설치와 빌드 중… (몇 분 걸립니다)');
+  const b = await remoteScript(id, [
+    FIND_NODE, '[ -n "$NODE" ] || exit 5', 'set -e', 'export PATH="$(dirname "$NODE"):$PATH"',
+    `cd ${d}`, 'npm install --no-audit --no-fund', '(cd web && npm install --no-audit --no-fund)', 'npm run build',
+  ].join('\n'), 20 * 60_000);
+  if (b.code !== 0) throw failed(`설치하다 멈췄습니다:\n${lastLines(b, 10)}`);
+
+  // connect starts it: its first start writes the config with the token and port
+  return connect(id);
+}
 
 /** start AgentDeck on the server in the background; it keeps running after SSH disconnects */
 async function remoteStart(id, server) {
@@ -217,8 +291,10 @@ async function remoteStart(id, server) {
     `cd ${remotePath(dir)} 2>/dev/null || exit 3`,
     'test -f server/dist/server/src/index.js || exit 4',
     'if systemctl --user cat agentdeck >/dev/null 2>&1; then systemctl --user start agentdeck; exit $?; fi',
-    'NODE=$(command -v node || ls -d "$HOME"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -1)',
+    FIND_NODE,
     '[ -n "$NODE" ] || exit 5',
+    // npm next to it, for updates from the app
+    'export PATH="$(dirname "$NODE"):$PATH"',
     'mkdir -p "$HOME/.agentdeck"',
     'if command -v setsid >/dev/null 2>&1; then D=setsid; else D=; fi',
     '$D nohup "$NODE" server/dist/server/src/index.js >> "$HOME/.agentdeck/server.log" 2>&1 < /dev/null &',
@@ -226,9 +302,8 @@ async function remoteStart(id, server) {
   ].join('\n');
   // an interactive login shell, so agents get the same PATH (conda, nvm, ...) as in a terminal;
   // plain sh when the user's shell setup does not cope with running without a terminal
-  let r = await sshHub().exec(id, `\${SHELL:-/bin/bash} -lic ${shq(script)} < /dev/null`, 40000);
-  if (r.code !== 0 && !START_FAIL[r.code]) r = await sshHub().exec(id, `/bin/sh -c ${shq(script)}`, 40000);
-  if (START_FAIL[r.code]) throw new Error(START_FAIL[r.code](dir));
+  const r = await remoteScript(id, script, 40000);
+  if (START_FAIL[r.code]) throw failed(START_FAIL[r.code](dir), { canInstall: true });
   if (r.code !== 0) throw new Error(`원격에서 AgentDeck을 켜지 못했습니다: ${(r.stderr || r.stdout).trim().split('\n').slice(-6).join('\n')}`);
 }
 
@@ -508,6 +583,36 @@ ipcMain.handle('server:reconnect', async (e) => {
   return { ok: false, error: 'unknown window' };
 });
 
+function connOf(sender) {
+  for (const [id, c] of conns) if (c.window && !c.window.isDestroyed() && c.window.webContents === sender) return id;
+  return null;
+}
+const oauthTimers = new Map();
+// 'same': the browser is on the server's machine already; 'ssh': forwarded; otherwise the user pastes
+ipcMain.handle('server:oauthForward', async (e, port) => {
+  const id = connOf(e.sender);
+  port = Number(port);
+  if (!id || !Number.isInteger(port) || port < 1024 || port > 65535) return { ok: false, error: '잘못된 요청' };
+  if (id === 'local') return { ok: true, mode: 'same' };
+  const server = loadServers().find((s) => s.id === id);
+  if (server?.type !== 'ssh') return { ok: false, error: 'SSH로 연결한 서버가 아닙니다' };
+  try {
+    await sshHub().ensure(id, server.host);
+    await sshHub().forwardSame(id, port);
+    // nobody takes ten minutes to sign in
+    clearTimeout(oauthTimers.get(`${id}:${port}`));
+    oauthTimers.set(`${id}:${port}`, setTimeout(() => { hub?.unforwardSame(id, port); oauthTimers.delete(`${id}:${port}`); }, 10 * 60_000));
+    return { ok: true, mode: 'ssh' };
+  } catch (err) { return { ok: false, error: String(err?.message ?? err) }; }
+});
+ipcMain.handle('server:oauthUnforward', async (e, port) => {
+  const id = connOf(e.sender);
+  if (!id || id === 'local') return;
+  clearTimeout(oauthTimers.get(`${id}:${Number(port)}`));
+  oauthTimers.delete(`${id}:${Number(port)}`);
+  await hub?.unforwardSame(id, Number(port));
+});
+
 ipcMain.handle('servers:list', guard(async () => ({
   servers: loadServers().map((s) => ({ ...s, savedPassword: !!loadSecrets()[s.id], open: isOpen(s.id) })), sshHosts: sshHosts(),
   local: { open: isOpen('local'), claude: hasCli('claude'), codex: hasCli('codex') },
@@ -548,9 +653,14 @@ ipcMain.handle('servers:answer', guard(async (reqId, answer, save) => {
   asks.delete(reqId);
   r?.(answer == null ? null : { answer: String(answer), save: !!save });
 }));
-const safe = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { return { ok: false, error: String(e?.message ?? e) }; } };
+const safe = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { return { ok: false, error: String(e?.message ?? e), canInstall: !!e?.canInstall }; } };
 ipcMain.handle('servers:connect', guard(safe((id) => connect(id))));
 ipcMain.handle('servers:startRemote', guard(safe((id) => startRemote(id))));
+ipcMain.handle('servers:install', guard(safe((id) => {
+  const server = loadServers().find((s) => s.id === id);
+  if (!server || server.type !== 'ssh') throw new Error('SSH 서버에만 설치할 수 있습니다');
+  return remoteInstall(id, server);
+})));
 
 // ---------- menu ----------
 function buildMenu() {

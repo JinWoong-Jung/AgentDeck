@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { AgentKind, ClientMsg, CreateSessionReq, ServerMsg, SessionMeta } from '../../shared/types.js';
 import { loadConfig } from './config.js';
+import { RemoteAccess } from './remote.js';
 import { Store } from './store.js';
 import { SessionManager } from './sessions.js';
 import { ClaudeDriver } from './adapters/claude.js';
@@ -24,7 +25,7 @@ import { McpAuthManager, McpManager, getMemory, getPermissions, setMemory, setPe
 import { networkInterfaces } from 'node:os';
 
 captureConsole();
-const cfg = loadConfig();
+const cfg = await loadConfig();
 setToolsDir(cfg.dataDir);
 const prefs = new PrefsStore(cfg.dataDir);
 const store = new Store(cfg.dataDir);
@@ -76,6 +77,7 @@ push.isWatched = (sid) => [...clients].some((c) => c.visible && c.focus === sid)
 push.allows = (kind) => prefs.allows(kind);
 const sessions = new SessionManager(store, drivers, broadcast, push, resolveUpload);
 const updater = new Updater(root, realDrivers, (k) => sessions.reloadAgent(k), () => restartSelf());
+const remote = new RemoteAccess(cfg.port, root, (url) => { prefs.set({ publicUrl: url }); });
 // a new login: running CLIs start again (after their turn) with it
 claudeDriver.onAuthChange = () => sessions.reloadAgent('claude');
 codexDriver.onAuthChange = () => sessions.reloadAgent('codex');
@@ -317,6 +319,15 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     setTimeout(restartSelf, 300);
     return;
   }
+  if (p === '/api/server/remote' && method === 'GET') return json(res, 200, await remote.status());
+  if (p === '/api/server/tailscale-serve' && method === 'POST') {
+    const b = await readJson<{ password?: string }>(req);
+    return json(res, 200, await remote.serve(b.password || undefined));
+  }
+  if (p === '/api/server/autostart' && method === 'POST') {
+    const b = await readJson<{ enable: boolean; password?: string }>(req);
+    return json(res, 200, await remote.autostart(!!b.enable, b.password || undefined));
+  }
   if (p === '/api/pair') {
     const urls: { url: string; label: string }[] = [];
     const add = (u: string, label: string) => { u = u.replace(/\/+$/, ''); if (u && !urls.some((x) => x.url === u)) urls.push({ url: u, label }); };
@@ -324,7 +335,9 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     const host = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '');
     const proto = String(req.headers['x-forwarded-proto'] ?? (host.endsWith('.ts.net') ? 'https' : 'http'));
     if (host && !/^(localhost|127\.|\[::1\])/.test(host)) add(`${proto}://${host}`, '지금 접속한 주소');
-    for (const list of Object.values(networkInterfaces())) {
+    // the server listens on 127.0.0.1 unless AGENTDECK_HOST says otherwise; then no LAN address reaches it
+    const listensWide = !/^(127\.|localhost$|::1$)/.test(cfg.host);
+    for (const list of listensWide ? Object.values(networkInterfaces()) : []) {
       for (const a of list ?? []) {
         if (a.family !== 'IPv4' || a.internal) continue;
         add(`http://${a.address}:${cfg.port}`, a.address.startsWith('100.') ? 'Tailscale IP' : '같은 네트워크');

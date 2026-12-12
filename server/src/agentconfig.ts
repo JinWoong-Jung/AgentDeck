@@ -226,7 +226,7 @@ export class McpManager {
 // ---------- signing MCP servers in (OAuth) ----------
 
 export interface ClaudeAuthHandle {
-  url: string; needsUser: boolean;
+  url: string; needsUser: boolean; callbackPort?: number;
   submit: (callbackUrl: string) => Promise<void>;
   connected: () => Promise<boolean>;
   close: () => void;
@@ -236,6 +236,32 @@ interface Flow {
   pub: McpAuthFlow;
   submit: (url: string) => Promise<void>;
   stop: () => void;
+}
+
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/** the one redirect_uri of an authorization URL, if it points back to this machine */
+function redirectOf(authUrl: string): { uri: string; port: number } | undefined {
+  try {
+    const all = new URL(authUrl).searchParams.getAll('redirect_uri');
+    if (all.length !== 1) return undefined;
+    const r = new URL(all[0]);
+    if (r.protocol !== 'http:' || !LOOPBACK.has(r.hostname)) return undefined;
+    return { uri: all[0], port: Number(r.port || 80) };
+  } catch { return undefined; }
+}
+
+/** a pasted address must be the CLI's own callback for this sign-in */
+function checkPasted(pasted: string, redirectUri?: string): string {
+  let u: URL;
+  try { u = new URL(pasted.trim()); } catch { throw new Error('주소창의 전체 주소(http://localhost:…/callback?code=…)를 붙여 넣어 주세요'); }
+  if (!u.searchParams.has('code') && !u.searchParams.has('error')) throw new Error('주소에 code가 없습니다. 로그인 후 넘어간 페이지의 주소 전체를 붙여 넣어 주세요');
+  if (u.searchParams.get('error')) throw new Error(`서비스가 로그인을 거절했습니다: ${u.searchParams.get('error_description') || u.searchParams.get('error')}`);
+  if (redirectUri) {
+    const r = new URL(redirectUri);
+    if (u.port !== r.port || u.pathname !== r.pathname) throw new Error('지금 진행 중인 로그인의 주소가 아닙니다. 마지막으로 연 로그인 페이지에서 받은 주소를 붙여 넣어 주세요');
+  }
+  return u.toString();
 }
 
 /**
@@ -272,16 +298,21 @@ export class McpAuthManager {
   async callback(id: string, url: string): Promise<McpAuthFlow> {
     const f = this.flows.get(id);
     if (!f) throw new Error('로그인이 만료되었습니다. 다시 시작해 주세요');
-    const u = url.trim();
-    if (!/^https?:\/\/\S+[?&](code|error)=/.test(u)) throw new Error('주소창의 전체 주소(…?code=… 가 들어 있는)를 붙여 넣어 주세요');
     if (f.pub.done) return f.pub;
-    await f.submit(u);
+    const u = checkPasted(url, f.pub.redirectUri);
+    try { await f.submit(u); } catch (e: any) {
+      console.log(`[mcp] ${f.pub.agent} ${f.pub.name} sign-in failed: ${e?.message ?? e}`);
+      throw e;
+    }
+    console.log(`[mcp] ${f.pub.agent} ${f.pub.name} signed in`);
     return f.pub;
   }
 
   private async startClaude(name: string): Promise<Flow> {
     const h = await this.claudeStart(name);
-    const pub: McpAuthFlow = { id: randomUUID(), agent: 'claude', name, url: h.url, startedAt: Date.now() };
+    const rd = redirectOf(h.url);
+    const pub: McpAuthFlow = { id: randomUUID(), agent: 'claude', name, url: h.url, startedAt: Date.now(), redirectUri: rd?.uri, callbackPort: h.callbackPort ?? rd?.port };
+    console.log(`[mcp] claude ${name}: sign-in started${pub.callbackPort ? ` (callback port ${pub.callbackPort})` : ''}`);
     let poll: NodeJS.Timeout | undefined;
     const end = (error?: string) => {
       if (pub.done || pub.error) return;
@@ -324,6 +355,9 @@ export class McpAuthManager {
         const m = !pub.url && out.match(/https?:\/\/[^\s]+/);
         if (m) {
           pub.url = m[0];
+          const rd = redirectOf(pub.url);
+          pub.redirectUri = rd?.uri; pub.callbackPort = rd?.port;
+          console.log(`[mcp] codex ${name}: sign-in started${pub.callbackPort ? ` (callback port ${pub.callbackPort})` : ''}`);
           clearTimeout(t);
           resolve({
             pub,

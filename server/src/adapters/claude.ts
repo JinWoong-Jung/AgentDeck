@@ -860,7 +860,12 @@ export class ClaudeDriver implements AgentDriver {
       return {
         url: (r?.authUrl as string | undefined) ?? '',
         needsUser: r?.requiresUserAction !== false && !!r?.authUrl,
-        submit: async (callbackUrl: string) => { await withTimeout(h.q.mcpSubmitOAuthCallbackUrl(name, callbackUrl), 60_000, '인증을 마치지 못했습니다'); },
+        callbackPort: typeof r?.callbackPort === 'number' ? r.callbackPort : undefined,
+        submit: async (callbackUrl: string) => {
+          await withTimeout(h.q.mcpSubmitOAuthCallbackUrl(name, callbackUrl), 60_000, '인증을 마치지 못했습니다');
+          // pick the new token up now rather than on the next session
+          await withTimeout(h.q.reconnectMcpServer(name), 30_000, '').catch(() => { /* the sign-in itself worked */ });
+        },
         connected: async () => ((await h.q.mcpServerStatus()) as any[]).some((x) => x.name === name && x.status === 'connected'),
         close: h.close,
       };

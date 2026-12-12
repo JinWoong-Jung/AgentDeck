@@ -69,9 +69,9 @@ Give the lead a goal and it delegates, sub-agents report back, and you watch the
 
 ### This Mac or any SSH server
 
-Work locally, or open a server from `~/.ssh/config` or `user@host`. The app tunnels over SSH, asks for a password once (Keychain optional) and starts AgentDeck on the server if it isn't running.
+Work locally, or open a server from `~/.ssh/config` or `user@host`. The app tunnels over SSH, asks for a password once (Keychain optional), installs AgentDeck on a new server and starts it when it isn't running.
 
-Sessions keep running on the server after you close the app.
+No terminal on the server needed. Sessions keep running after you close the app.
 
 </td>
 <td width="55%">
@@ -86,7 +86,7 @@ Sessions keep running on the server after you close the app.
 
 ### Connect your tools
 
-Add Notion, GitHub, Linear, Figma, Gmail, Google Drive and more with one click, then sign in right from Settings.
+Add Notion, GitHub, Linear, Figma, Gmail, Google Drive and more with one click, then sign in right from Settings, even when the agents run on a remote server.
 
 Settings also cover new-session defaults, notifications, permission rules, `CLAUDE.md` / `AGENTS.md`, server logs and updates.
 
@@ -115,7 +115,8 @@ Your existing logins and config in `~/.claude` and `~/.codex` are used as-is. Hi
 1. **Download** [`AgentDeck-mac-arm64.dmg`](https://github.com/JinWoong-Jung/AgentDeck/releases/latest/download/AgentDeck-mac-arm64.dmg) and drag AgentDeck to Applications.
 2. **Open it** and pick where to run:
    - **This Mac**: uses the `claude` and `codex` installed on your Mac. Missing CLIs can be installed from Settings → Updates.
-   - **SSH server**: add a host, then click **Open**. Install AgentDeck on the server once first (below).
+   - **SSH server**: add a host, then click **Open**. On a new server, click **Install on server**: the app sets up Node.js (if missing) and AgentDeck there.
+3. **Sign in** to Claude and Codex from the account menu (bottom left).
 
 <details>
 <summary><b>"AgentDeck can't be opened" on first launch</b></summary>
@@ -127,29 +128,19 @@ The app is not notarized by Apple. Click **Done**, then go to System Settings �
 
 ## Server setup
 
-Needed only for SSH servers. Requirements: Linux, Node.js 20+, git, and logged-in CLIs (`claude` then `/login`, and `codex login`, or sign in later from the app). `bubblewrap` is recommended for the Codex sandbox.
+The Mac app installs and starts AgentDeck over SSH, so there is nothing to do on the server. It needs Linux or macOS with `git`, and `curl` or `wget` if Node.js 20+ isn't there. On a shared server it picks a free port.
+
+From Settings → Server you can also keep AgentDeck running across reboots (a systemd user service), and update AgentDeck and the CLIs from Settings → Updates. Steps that need root ask for the sudo password once and don't store it.
+
+<details>
+<summary><b>Install by hand instead</b></summary>
+<br />
 
 ```bash
 git clone https://github.com/JinWoong-Jung/AgentDeck.git ~/AgentDeck
 cd ~/AgentDeck
 npm install && (cd web && npm install) && npm run build
 ```
-
-That's it. The Mac app starts the server over SSH when you open it.
-
-<details>
-<summary><b>Keep it running with systemd</b></summary>
-<br />
-
-```bash
-mkdir -p ~/.config/systemd/user
-cp deploy/agentdeck.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now agentdeck
-sudo loginctl enable-linger $USER
-```
-
-Add conda or pyenv paths to `Environment=PATH=…` in the unit file if your agents need them.
 
 </details>
 
@@ -161,7 +152,7 @@ Set with environment variables or `~/.agentdeck/config.json`.
 
 | Variable | Default | |
 |---|---|---|
-| `AGENTDECK_PORT` | `8787` | Port |
+| `AGENTDECK_PORT` | `8787`, or the next free one | Port |
 | `AGENTDECK_CWD` | `~` | Where the folder picker starts |
 | `AGENTDECK_HOME` | `~/.agentdeck` | Data folder |
 | `CLAUDE_BIN` / `CODEX_BIN` | auto | CLI to use. By default the newest of the installed, updated or bundled copy |
